@@ -196,7 +196,10 @@ class Intercom(
         "${PRESENCE_PREFIX}+" to 1,
         LOCK_TOPIC to 1,
         TWOWAY_TOPIC to 1,
-        "${AUDIO_PREFIX}+/+" to 0
+        // fleet (2026-12-21, phone calls): only frames meant for this Portal. "+/+" made the broker send EVERY call's audio
+        // (~256 kbit/s) to every online Portal, which then threw it away in handleAudio.
+        "${AUDIO_PREFIX}+/all" to 0,
+        "${AUDIO_PREFIX}+/$deviceId" to 0
     )
 
     private fun ownPresenceTopic() = "$PRESENCE_PREFIX$deviceId"
