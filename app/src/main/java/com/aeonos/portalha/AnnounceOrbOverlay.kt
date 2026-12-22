@@ -13,6 +13,7 @@ import android.graphics.Shader
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import android.view.View
 import android.view.WindowManager
 import kotlin.math.abs
@@ -128,6 +129,7 @@ class AnnounceOrbOverlay(
         private val t0 = System.nanoTime()
         private val parts = Array(55) { Spark() }
         private var lastT = 0f
+        private var logged = false
         // ~30 pictures a second (it was every screen refresh), only while the orb is attached AND visible.
         private val tick = object : Runnable {
             override fun run() {
@@ -178,11 +180,16 @@ class AnnounceOrbOverlay(
             val cy = if (aside && w < h) h * 0.30f else h / 2f
             val t = (System.nanoTime() - t0) / 1e9f
             val dt = (t - lastT).coerceIn(0f, 0.1f) * 60f; lastT = t   // in 1/60 s, so the speed does not depend on the picture rate
-            val maxR = min(w, h) / 2f * 0.52f                 // SIZE: outermost edge ~1.11 x maxR (rim glow + breathing)
+            val maxR = min(w, h) / 2f * (if (aside) 0.52f else 0.565f)   // SIZE: outermost edge ~1.05-1.11 x maxR (rim glow + breathing)
             val OPAC = 0.84f; val RIM = 2.01f                 // opacity 84, rim 201
             val tv = if (live) level / 100f else 0f
             smoothV += (tv - smoothV) * (1f - 0.75f.pow(dt))
             warmth += ((if (transmitting) 1f else 0f) - warmth) * (1f - 0.78f.pow(dt))   // quick graceful blue<->orange
+            if (!logged) {   // once per showing: where the circle really is (a Portal+ has no adb for a screenshot)
+                logged = true
+                Log.i("PortalHA", "orb: screen=${w.toInt()}x${h.toInt()} window=${width}x$height at ${at[0]},${at[1]} centre=$cx,$cy " +
+                    "radius=${maxR * 0.95f} aside=$aside dpi=${resources.displayMetrics.xdpi}x${resources.displayMetrics.ydpi} scale=$scaleX,$scaleY")
+            }
             val breathe = 1f + 0.015f * sin(t * 2.1f) + smoothV * 0.05f
             val r = maxR * 0.95f * breathe
             val bright = if (live) 1f else 0.85f
@@ -244,7 +251,7 @@ class AnnounceOrbOverlay(
         }
         private companion object {
             const val FRAME_MS = 26L                              // + the wait for the next refresh = ~30 a second
-            val DIM = Color.argb(204, 5, 7, 11)                   // the same everywhere, the page is still faintly there
+            val DIM = Color.argb(219, 5, 7, 11)                   // the same everywhere, the page is still faintly there
         }
     }
 }
