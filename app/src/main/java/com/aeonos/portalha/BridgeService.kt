@@ -1374,7 +1374,7 @@ class BridgeService : Service() {
                 receiveOrb = ro
                 // fleet: a call = the circle on the left beside the call page's name and buttons; everything else = an
                 // announcement: in the middle of the dimmed screen (Fabio, 2026-12-21).
-                fun aim() { val call = intercom?.rxCall == true; ro.setAside(call, if (call) null else "Announcement") }
+                fun aim() { val call = intercom?.rxCall == true; ro.setAside(call, if (call) null else "Announcement", dot = call && intercom?.rxVideo == true) }
                 it.onReceiveStart = {
                     ScreenControl.wake(this); lastActivityMs = System.currentTimeMillis()
                     // An announcement plays on STREAM_MUSIC and boosts that stream to the

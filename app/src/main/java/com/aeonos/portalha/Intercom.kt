@@ -43,6 +43,7 @@ class Intercom(
 ) {
     companion object {
         const val CALL_SENDER = "phone-"        // fleet: portal_call.py's sender names
+        const val VIDEO_SENDER = "phonev-"      // the same call while the other side's picture is on the page
         private const val PLAY_TAIL_MS = 450L   // fleet: no frame for this long = the message is over (PLAY_IDLE_MS is unchanged)
         private const val TAG = "PortalHA"
         const val PRESENCE_PREFIX = "portal/intercom/presence/"
@@ -291,7 +292,8 @@ class Intercom(
         // Keep latency low: if frames back up (a burst, or playback briefly behind),
         // drop the oldest so we don't drift further and further behind the speaker.
         while (playQueue.size >= MAX_QUEUED_FRAMES) playQueue.poll()
-        rxCall = sender.startsWith(CALL_SENDER)
+        rxVideo = sender.startsWith(VIDEO_SENDER)
+        rxCall = rxVideo || sender.startsWith(CALL_SENDER)
         playQueue.offer(payload)
     }
 
@@ -303,6 +305,8 @@ class Intercom(
     @Volatile var onReceiveTail: (() -> Unit)? = null
     // fleet: what arrives now is a phone CALL (portal_call.py sends as "phone-<name>"), not an announcement.
     @Volatile var rxCall = false
+        private set
+    @Volatile var rxVideo = false
         private set
     private val playQueue = LinkedBlockingQueue<ByteArray>()
     private val playRunning = AtomicBoolean(false)

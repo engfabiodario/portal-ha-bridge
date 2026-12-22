@@ -54,6 +54,7 @@ class AnnounceOrbOverlay(
     @Volatile private var lastTransmitting = false
     @Volatile private var lastAside = false
     @Volatile private var lastCaption: String? = null
+    @Volatile private var lastDot = false
 
     fun show() {
         if (!Settings.canDrawOverlays(context)) return
@@ -77,7 +78,7 @@ class AnnounceOrbOverlay(
                 }
                 // Apply any state set between show() and this post running.
                 v.live = lastLive; v.level = lastLevel; v.transmitting = lastTransmitting
-                v.aside = lastAside; v.caption = lastCaption
+                v.aside = lastAside; v.caption = lastCaption; v.dot = lastDot
                 view = v
                 wm.addView(v, lp)
             }
@@ -88,10 +89,12 @@ class AnnounceOrbOverlay(
     fun setLevel(level: Int) { lastLevel = level; view?.level = level }
     fun setTransmitting(t: Boolean) { lastTransmitting = t; view?.transmitting = t }
 
-    /** Call = aside, no dimming. Announcement = in the middle, the screen dimmed, [caption] under the circle. */
-    fun setAside(aside: Boolean, caption: String?) {
-        lastAside = aside; lastCaption = caption
-        view?.let { it.aside = aside; it.caption = caption }
+    /** Call = aside, no dimming. Announcement = in the middle, the screen dimmed, [caption] under the circle.
+     *  [dot] = a call with the other side's picture on the page: only a small blue dot in the top left corner, so it does not cover
+     *  the picture. It is still drawn HERE, not by the page: as long as somebody is connected, this Portal shows it. */
+    fun setAside(aside: Boolean, caption: String?, dot: Boolean = false) {
+        lastAside = aside; lastCaption = caption; lastDot = dot
+        view?.let { it.aside = aside; it.caption = caption; it.dot = dot }
     }
     val isShown: Boolean get() = view != null
 
@@ -110,6 +113,7 @@ class AnnounceOrbOverlay(
         @Volatile var live = false
         @Volatile var transmitting = false   // this Portal holds the floor → warm toward orange
         @Volatile var aside = false
+        @Volatile var dot = false
         @Volatile var caption: String? = null   // set = an announcement: dimmed screen + this line under the circle
         private var smoothV = 0f
         private var warmth = 0f
@@ -130,6 +134,8 @@ class AnnounceOrbOverlay(
         private val parts = Array(55) { Spark() }
         private var lastT = 0f
         private var logged = false
+        private var loggedDot = false
+        private val dot1 = Paint(Paint.ANTI_ALIAS_FLAG)
         // ~30 pictures a second (it was every screen refresh), only while the orb is attached AND visible.
         private val tick = object : Runnable {
             override fun run() {
@@ -176,6 +182,17 @@ class AnnounceOrbOverlay(
             canvas.save(); canvas.translate(-at[0].toFloat(), -at[1].toFloat())
             val cap = caption
             if (cap != null) canvas.drawColor(DIM)
+            if (dot) {
+                val r = min(w, h) * 0.022f; val x = min(w, h) * 0.056f; val y = min(w, h) * 0.062f
+                val p = 0.5f + 0.5f * sin((System.nanoTime() - t0) / 1e9f * 2.1f)
+                dot1.color = Color.argb((40 + 50 * p).toInt(), 47, 139, 255); canvas.drawCircle(x, y, r * 1.75f, dot1)
+                dot1.color = Color.argb(150, 47, 139, 255); canvas.drawCircle(x, y, r * 1.35f, dot1)
+                dot1.color = Color.rgb(217, 243, 255); canvas.drawCircle(x, y, r * 1.12f, dot1)
+                dot1.color = Color.rgb(63, 151, 245); canvas.drawCircle(x, y, r * 0.88f, dot1)
+                canvas.restore()
+                if (!loggedDot) { loggedDot = true; Log.i("PortalHA", "orb: dot at $x,$y r=$r screen=${w.toInt()}x${h.toInt()}") }
+                return
+            }
             val cx = if (aside && w >= h) w * 0.25f else w / 2f
             val cy = if (aside && w < h) h * 0.30f else h / 2f
             val t = (System.nanoTime() - t0) / 1e9f
