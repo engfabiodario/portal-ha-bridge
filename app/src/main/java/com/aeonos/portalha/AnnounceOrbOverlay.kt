@@ -25,11 +25,15 @@ import kotlin.random.Random
 // active. ORANGE on the transmitting Portal (interactive: tap anywhere to stop); BLUE on every
 // receiving Portal (non-touchable) while it plays an announcement. A glowing layered rim, a
 // swirling interior vortex, and orbiting sparks; setLevel drives the throb from the live audio.
-// Look tuned on-device: size 100, opacity 84, rim 201, energy 0.
+// Look tuned on-device: opacity 84, rim 201, energy 0. SIZE: 100 filled the height and was cut off at the top and bottom of
+// a 10" Portal (Fabio, 2026-12-21) - now at most ~58 % of the screen's shorter side including glow, breathing and sparks.
+// [aside] (the receiving orb): a quarter in from the left on a landscape screen (upper third on a portrait one), so the call
+// page (/neo-call/wall) has the rest of the screen for the name and the buttons. The interactive orbs stay in the middle.
 class AnnounceOrbOverlay(
     private val context: Context,
     private val blue: Boolean = false,
     private val interactive: Boolean = false,
+    private val aside: Boolean = false,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val wm get() = context.getSystemService(WindowManager::class.java)
@@ -49,7 +53,7 @@ class AnnounceOrbOverlay(
         main.post {
             if (view != null) return@post
             runCatching {
-                val v = OrbView(context, blue)
+                val v = OrbView(context, blue, aside)
                 var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
@@ -84,7 +88,7 @@ class AnnounceOrbOverlay(
         }
     }
 
-    private class OrbView(context: Context, private val blue: Boolean) : View(context) {
+    private class OrbView(context: Context, private val blue: Boolean, private val aside: Boolean) : View(context) {
         @Volatile var level = 0
         @Volatile var live = false
         @Volatile var transmitting = false   // this Portal holds the floor → warm toward orange
@@ -130,9 +134,10 @@ class AnnounceOrbOverlay(
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat(); val h = height.toFloat()
             if (w < 2f || h < 2f) return
-            val cx = w / 2f; val cy = h / 2f
+            val cx = if (aside && w >= h) w * 0.25f else w / 2f
+            val cy = if (aside && w < h) h * 0.30f else h / 2f
             val t = (System.nanoTime() - t0) / 1e9f
-            val maxR = min(w, h) / 2f * 0.99f                 // SIZE = 100
+            val maxR = min(w, h) / 2f * 0.52f                 // SIZE: outermost edge ~1.11 x maxR (rim glow + breathing)
             val OPAC = 0.84f; val RIM = 2.01f                 // opacity 84, rim 201
             val tv = if (live) level / 100f else 0f
             smoothV += (tv - smoothV) * 0.25f

@@ -1370,7 +1370,7 @@ class BridgeService : Service() {
             .also {
                 it.attachSoundMonitor(if (coexist) null else soundMonitor)
                 it.setOnDemandCapture(coexist)
-                val ro = AnnounceOrbOverlay(this, blue = true, interactive = false)
+                val ro = AnnounceOrbOverlay(this, blue = true, interactive = false, aside = true)
                 receiveOrb = ro
                 it.onReceiveStart = {
                     ScreenControl.wake(this); lastActivityMs = System.currentTimeMillis()

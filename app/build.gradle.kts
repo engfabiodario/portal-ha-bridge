@@ -24,6 +24,9 @@ android {
         targetSdk = 35
         versionCode = 49
         versionName = "1.21.1"
+        // fleet (2026-12-21): the commit this APK was built from (Build-BridgeFork.ps1 -PfleetGitSha), shown to HA as the
+        // device's software version "1.21.1-fleet+<sha7>": rollouts prove which build runs, pages know what it can draw.
+        buildConfigField("String", "FLEET_SHA", "\"${(project.findProperty("fleetGitSha") as String? ?: "").take(7)}\"")
 
         // Portals are ARM — ship only ARM native libs (Vosk/RootEncoder bundle x86 +
         // x86_64 + mips for emulators, ~20 MB of dead weight on real hardware).

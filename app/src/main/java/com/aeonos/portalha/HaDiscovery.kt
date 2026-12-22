@@ -752,7 +752,8 @@ object HaDiscovery {
     private fun device(deviceId: String, escapedName: String): String {
         val mac = wifiMac()
         val connections = if (mac != null) ""","connections":[["mac","$mac"]]""" else ""
-        return """{"identifiers":["$deviceId"],"name":"$escapedName","model":"Meta Portal","manufacturer":"Meta"$connections}"""
+        val sw = BuildConfig.VERSION_NAME + if (BuildConfig.FLEET_SHA.isEmpty()) "" else "-fleet+${BuildConfig.FLEET_SHA}"
+        return """{"identifiers":["$deviceId"],"name":"$escapedName","model":"Meta Portal","manufacturer":"Meta","sw_version":"$sw"$connections}"""
     }
 
     // ── Wi-Fi MAC (fleet 2026-10-21) ──────────────────────────────────────────
