@@ -78,7 +78,7 @@ class AnnounceOrbOverlay(
                 }
                 // Apply any state set between show() and this post running.
                 v.live = lastLive; v.level = lastLevel; v.transmitting = lastTransmitting
-                v.aside = lastAside; v.caption = lastCaption; v.dot = lastDot
+                v.aside = lastAside; v.caption = lastCaption; v.small = lastDot
                 view = v
                 wm.addView(v, lp)
             }
@@ -94,7 +94,7 @@ class AnnounceOrbOverlay(
      *  the picture. It is still drawn HERE, not by the page: as long as somebody is connected, this Portal shows it. */
     fun setAside(aside: Boolean, caption: String?, dot: Boolean = false) {
         lastAside = aside; lastCaption = caption; lastDot = dot
-        view?.let { it.aside = aside; it.caption = caption; it.dot = dot }
+        view?.let { it.aside = aside; it.caption = caption; it.small = dot }
     }
     val isShown: Boolean get() = view != null
 
@@ -113,7 +113,7 @@ class AnnounceOrbOverlay(
         @Volatile var live = false
         @Volatile var transmitting = false   // this Portal holds the floor → warm toward orange
         @Volatile var aside = false
-        @Volatile var dot = false
+        @Volatile var small = false
         @Volatile var caption: String? = null   // set = an announcement: dimmed screen + this line under the circle
         private var smoothV = 0f
         private var warmth = 0f
@@ -182,7 +182,7 @@ class AnnounceOrbOverlay(
             canvas.save(); canvas.translate(-at[0].toFloat(), -at[1].toFloat())
             val cap = caption
             if (cap != null) canvas.drawColor(DIM)
-            if (dot) {
+            if (small) {
                 val r = min(w, h) * 0.022f; val x = min(w, h) * 0.056f; val y = min(w, h) * 0.062f
                 val p = 0.5f + 0.5f * sin((System.nanoTime() - t0) / 1e9f * 2.1f)
                 dot1.color = Color.argb((40 + 50 * p).toInt(), 47, 139, 255); canvas.drawCircle(x, y, r * 1.75f, dot1)
