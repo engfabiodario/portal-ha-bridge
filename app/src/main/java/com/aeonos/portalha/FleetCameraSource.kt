@@ -22,7 +22,10 @@ import com.pedro.library.util.sources.video.VideoSource
 // Same Camera2ApiManager underneath (same session/request/fps handling).
 class FleetCameraSource(context: Context) : VideoSource() {
 
-    private val camera = Camera2ApiManager(context).also { it.setCameraCallbacks(openLog) }
+    private val camera = Camera2ApiManager(context).also { it.setCameraCallbacks(OpenLog()) }
+    // fleet (2026-12-22, review b3-01): the open call got no answer in time and was given up (see start / stop).
+    @Volatile private var abandoned = false
+    @Volatile private var answered = false
     private var surface: Surface? = null
     @Volatile var bufferSize = "?"
         private set
@@ -42,14 +45,63 @@ class FleetCameraSource(context: Context) : VideoSource() {
             bufferSize = "${bw}x$bh"
             surfaceTexture.setDefaultBufferSize(bw, bh)
             surface = Surface(surfaceTexture)
+            newest = this
             camera.prepareCamera(surface, fps)
-            camera.openCameraFacing(CameraHelper.Facing.FRONT)
+            // fleet (2026-12-22, review b3-01): openCameraFacing waits WITHOUT a limit until the camera service answered (and
+            // the capture session exists). No answer in OPEN_DEADLINE_MS: the library's lock is released from outside, the
+            // start fails like any other failed start and the dead-stream recovery tries again with a new manager.
+            val block = testBlockS; testBlockS = 0
+            if (testLost) { testLost = false; loseTheAnswer() }
+            val inTime = OpenGuard(OPEN_DEADLINE_MS) { abandoned = true; releaseOpenLock() }.run {
+                if (block > 0) blockForTest(block)
+                camera.openCameraFacing(CameraHelper.Facing.FRONT)
+            }
+            if (!inTime) {
+                abandoned = true
+                val why = "no answer to the open in ${OPEN_DEADLINE_MS / 1000} s"
+                timeoutCount++
+                // After a service restart the old service's call can give up while the new one streams: only the newest
+                // camera writes the shared state (self-heal, the camera revive and the status line read it).
+                if (newest === this) { opened = false; timeoutsInARow++; last = why; lastElapsed = SystemClock.elapsedRealtime() }
+                Log.e("PortalHA", "camera: $why - given up (#$timeoutCount, $timeoutsInARow in a row${if (newest === this) "" else "; an older camera, the newer one is not touched"})")
+                throw CameraOpenTimeout(why)
+            }
         }
+    }
+
+    /** The lock openCameraId waits on (RootEncoder 2.4.6, private field 'semaphore'; null = the library changed). */
+    private fun openLock(): java.util.concurrent.Semaphore? = runCatching {
+        Camera2ApiManager::class.java.getDeclaredField("semaphore").let { it.isAccessible = true; it.get(camera) as java.util.concurrent.Semaphore }
+    }.onFailure { Log.w("PortalHA", "camera: the library's open lock is not reachable: ${it.message}") }.getOrNull()
+
+    private fun releaseOpenLock() { openLock()?.release() }
+
+    /** Closing can block as long as the camera service does: never on the camera thread once the open was given up. */
+    private fun closeAbandoned() {
+        Thread({
+            if (!answered) runCatching { openLock()?.tryAcquire(LATE_ANSWER_MS, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            runCatching { camera.closeCamera() }.onFailure { Log.w("PortalHA", "camera: closing the given-up open failed: ${it.message}") }
+            Log.i("PortalHA", "camera: the given-up open is closed (answered=$answered)")
+        }, "portal-ha-camera-cleanup").also { it.isDaemon = true; it.start() }
+    }
+
+    // Tests (control/set camera_test:lost | block:<s>, one shot): the answer of the next open is taken away / the next open
+    // blocks like a hung camera service.
+    private fun loseTheAnswer() {
+        val l = openLock() ?: return
+        Thread({ l.acquireUninterruptibly() }, "portal-ha-camera-test").also { it.isDaemon = true; it.start() }
+        SystemClock.sleep(100)
+        Log.w("PortalHA", "camera: TEST - the answer of this open gets lost")
+    }
+    private fun blockForTest(s: Int) {
+        Log.w("PortalHA", "camera: TEST - this open blocks for $s s")
+        SystemClock.sleep(s * 1000L)       // not interruptible, like the real call
     }
 
     override fun stop() {
         // fleet (2026-11-21, review b3-03): always close. A refused open (cover / background 'Open failed: 3') leaves
         // isRunning false but the library's 'Camera2ApiManager Id = 0' thread alive; closeCamera() is null-safe.
+        if (abandoned) { closeAbandoned(); return }
         runCatching { camera.closeCamera() }.onFailure { Log.w("PortalHA", "camera: close failed: ${it.message}") }
     }
 
@@ -58,7 +110,32 @@ class FleetCameraSource(context: Context) : VideoSource() {
         surface = null
     }
 
-    override fun isRunning(): Boolean = camera.isRunning
+    override fun isRunning(): Boolean = !abandoned && camera.isRunning
+
+    class CameraOpenTimeout(why: String) : IllegalStateException(why)
+
+    private inner class OpenLog : CameraCallbacks {
+        override fun onCameraChanged(facing: CameraHelper.Facing) = Unit
+        override fun onCameraOpened() {
+            answered = true
+            if (abandoned) { Log.w("PortalHA", "camera: a late answer to a given-up open"); return }
+            if (newest !== this@FleetCameraSource) { Log.w("PortalHA", "camera: an older camera opened late - the newer one counts"); return }
+            opened = true; openCount++; timeoutsInARow = 0; last = "opened"; lastElapsed = SystemClock.elapsedRealtime()
+            Log.i("PortalHA", "camera: opened (front, open #$openCount)")
+        }
+        override fun onCameraDisconnected() {
+            answered = true
+            if (abandoned || newest !== this@FleetCameraSource) return
+            opened = false; timeoutsInARow = 0; last = "disconnected"; lastElapsed = SystemClock.elapsedRealtime()
+            Log.i("PortalHA", "camera: disconnected")
+        }
+        override fun onCameraError(error: String) {
+            answered = true
+            if (abandoned || newest !== this@FleetCameraSource) return
+            opened = false; refusedCount++; timeoutsInARow = 0; last = "refused: $error"; lastElapsed = SystemClock.elapsedRealtime()
+            Log.w("PortalHA", "camera: open refused / error: $error (refusal #$refusedCount)")
+        }
+    }
 
     companion object {
         /**
@@ -77,22 +154,18 @@ class FleetCameraSource(context: Context) : VideoSource() {
             private set
         @Volatile var refusedCount = 0
             private set
-        fun status(): String = "camera: last='$last' ${if (lastElapsed == 0L) "never" else "${(SystemClock.elapsedRealtime() - lastElapsed) / 1000}s ago"} opened=$openCount refused=$refusedCount"
-        private val openLog = object : CameraCallbacks {
-            override fun onCameraChanged(facing: CameraHelper.Facing) = Unit
-            override fun onCameraOpened() {
-                opened = true; openCount++; last = "opened"; lastElapsed = SystemClock.elapsedRealtime()
-                Log.i("PortalHA", "camera: opened (front, open #$openCount)")
-            }
-            override fun onCameraDisconnected() {
-                opened = false; last = "disconnected"; lastElapsed = SystemClock.elapsedRealtime()
-                Log.i("PortalHA", "camera: disconnected")
-            }
-            override fun onCameraError(error: String) {
-                opened = false; refusedCount++; last = "refused: $error"; lastElapsed = SystemClock.elapsedRealtime()
-                Log.w("PortalHA", "camera: open refused / error: $error (refusal #$refusedCount)")
-            }
-        }
+        /** The source started last; an older one that ends late no longer writes [last] / [opened]. */
+        @Volatile private var newest: FleetCameraSource? = null
+        /** Opens the camera service never answered: all / since its last answer. */
+        @Volatile var timeoutCount = 0
+            private set
+        @Volatile var timeoutsInARow = 0
+            private set
+        const val OPEN_DEADLINE_MS = 30_000L
+        private const val LATE_ANSWER_MS = 60_000L
+        @Volatile var testLost = false
+        @Volatile var testBlockS = 0
+        fun status(): String = "camera: last='$last' ${if (lastElapsed == 0L) "never" else "${(SystemClock.elapsedRealtime() - lastElapsed) / 1000}s ago"} opened=$openCount refused=$refusedCount timeouts=$timeoutCount"
     }
 
     /** Experimental camera hop (see RtspStreamer.cameraId). */

@@ -62,6 +62,9 @@ class RtspStreamer(private val context: Context, private val port: Int = 8554) :
         private set
     @Volatile var startFailures = 0
         private set
+    /** fleet (2026-12-22, review b3-01): the last start() gave up because the camera never answered (cleared by the next). */
+    @Volatile var openTimedOut = false
+        private set
     private fun noteStartFailure(what: String) {
         startFailures++
         lastStartFailure = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date()) + " " + what.take(160)
@@ -120,6 +123,7 @@ class RtspStreamer(private val context: Context, private val port: Int = 8554) :
      */
     fun start(width: Int, height: Int, fps: Int, bitrate: Int, withAudio: Boolean, iFrameS: Int = 2): Boolean {
         if (isStreaming) return true
+        openTimedOut = false
         baseWidth = width; baseHeight = height; baseFps = fps; baseBitrate = bitrate; baseAudio = withAudio; baseIFrameS = iFrameS
         return runCatching {
             // Portal cameras are all front-facing; RootEncoder defaults to BACK
@@ -258,6 +262,7 @@ class RtspStreamer(private val context: Context, private val port: Int = 8554) :
             }
         }.getOrElse {
             Log.w(TAG, "RTSP start error: ${it.message}", it)
+            openTimedOut = it is FleetCameraSource.CameraOpenTimeout
             noteStartFailure("start error ${it.javaClass.simpleName}: ${it.message}")
             val s = stream
             stream = null

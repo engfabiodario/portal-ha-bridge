@@ -136,6 +136,7 @@ class BridgeService : Service() {
         private const val CAMERA_REVIVE_DARK_MS = 15_000L
         // Command-thread watchdog (review b1-01): stack dump + self-heal 'failing' after this long in one task.
         private const val CMD_STUCK_DUMP_MS = 90_000L
+        private const val CAMERA_STUCK_RESTART_MS = 180_000L
         private const val CAMERA_REVIVE_REPEAT_MS = 4 * 60_000L
         private const val CAMERA_REVIVE_SLOW_MS = 15 * 60_000L
         // MQTT publisher (audit bridge-code.3).
@@ -506,43 +507,21 @@ class BridgeService : Service() {
     // fleet (2026-11-20, review b1-07): set first thing in onDestroy - a late task of this instance never starts a stream.
     @Volatile private var destroyed = false
 
-    /**
-     * fleet (2026-11-20, review b1-01): a single-thread executor that knows WHAT it runs and since when - every task
-     * (MQTT commands and the camera start / stop / restart work alike), so the command-thread watchdog sees a camera call
-     * that never returns too. A submit after shutdown (a delayed lambda of a destroyed service) is logged and dropped
-     * instead of throwing RejectedExecutionException on the main thread (= app crash, review b1-07).
-     */
-    private class WatchedExecutor(private val name: String) {
-        @Volatile var thread: Thread? = null
-            private set
-        @Volatile var busySince = 0L      // elapsedRealtime the running task started; 0 = idle
-            private set
-        @Volatile var busyLabel = ""
-            private set
-        private val ex = Executors.newSingleThreadExecutor { r -> Thread(r, name).also { it.isDaemon = true; thread = it } }
-
-        fun submit(label: String = "internal task", task: () -> Unit): java.util.concurrent.Future<*>? = try {
-            ex.submit(Runnable {
-                busyLabel = label; busySince = android.os.SystemClock.elapsedRealtime()
-                try { task() } finally { busySince = 0L }
-            })
-        } catch (e: java.util.concurrent.RejectedExecutionException) {
-            Log.w(TAG, "$name: '$label' dropped - the executor is stopped"); null
-        }
-
-        fun busyMs(): Long = busySince.let { if (it == 0L) 0L else android.os.SystemClock.elapsedRealtime() - it }
-        fun shutdownNow() { ex.shutdownNow() }
-        fun awaitTermination(ms: Long): Boolean =
-            runCatching { ex.awaitTermination(ms, java.util.concurrent.TimeUnit.MILLISECONDS) }.getOrDefault(false)
-    }
+    // Single worker threads that know WHAT they run and since when (CameraLane.kt; review b1-01 / b1-07). A submit after
+    // shutdown is logged and dropped instead of crashing the app.
+    private fun watchedExecutor(name: String) = WatchedExecutor(name, { android.os.SystemClock.elapsedRealtime() }, { Log.w(TAG, it) })
 
     // Paho's callback thread must never block: a synchronous publish() from inside
     // messageArrived deadlocks the client — QoS 0 token completion is dispatched by
     // that same callback thread. All inbound commands run on this executor instead.
-    private val commandExecutor = WatchedExecutor("portal-ha-cmd")
+    private val commandExecutor = watchedExecutor("portal-ha-cmd")
     // fleet (2026-11-20, review b1-01): control/set and selfheal/set always run here, so 'status' and 'restart_service'
-    // still answer while the command thread hangs (restart_stream hands its camera work to the command thread).
-    private val controlExecutor = WatchedExecutor("portal-ha-control")
+    // still answer while the command thread hangs (restart_stream hands its camera work to the camera thread).
+    private val controlExecutor = watchedExecutor("portal-ha-control")
+    // fleet (2026-12-22, review b3-01): EVERY camera start / stop / restart runs here, one after the other. The camera
+    // service can take seconds to answer - or never answer - and that used to hold up the wall's commands (screen, volume,
+    // brightness, settings) on the command thread. Never call restartStream / applyCameraStateNow anywhere else.
+    private val cameraExecutor = watchedExecutor("portal-ha-camera")
     @Volatile private var mqtt: MqttClient? = null
     @Volatile private var mqttThread: Thread? = null
     @Volatile private var prefs: Prefs? = null
@@ -613,7 +592,7 @@ class BridgeService : Service() {
 
     // Camera
     private var cameraStream: CameraStream? = null
-    private var rtspStreamer: RtspStreamer? = null
+    @Volatile private var rtspStreamer: RtspStreamer? = null
     // Fleet: Meta smart-camera framing (fixed full field instead of the AI cameraman's zoom).
     private var smartCamera: SmartCamera? = null
     private val mediaKeepAlive = MediaKeepAlive()
@@ -1021,7 +1000,7 @@ class BridgeService : Service() {
                 if (raw.isNotEmpty() && size == null) Log.w(TAG, "cameraview: bad size '$raw' (WxH, even) - using the default")
                 if (newVal != p.streamSize) {
                     p.streamSize = newVal
-                    commandExecutor.submit {
+                    cameraExecutor.submit("camera view size", once = true) {
                         rtspStreamer?.let {
                             it.sizeOverride = parseStreamSize(p.streamSize)
                             if (it.isStreaming) restartStream(it, "camera view size")
@@ -1067,7 +1046,7 @@ class BridgeService : Service() {
             else -> note = "refused: JSON {user,password} | off | status"
         }
         if (changed) {
-            commandExecutor.submit {
+            cameraExecutor.submit("rtsp login") {
                 rtspStreamer?.let {
                     it.authUser = p.rtspUser; it.authPassword = p.rtspPassword
                     if (it.isStreaming) restartStream(it, "rtsp login changed")
@@ -1157,7 +1136,7 @@ class BridgeService : Service() {
             else -> note = "refused: unknown command (JSON | status | reset)"
         }
         if (changed) {
-            commandExecutor.submit {
+            cameraExecutor.submit("camera encoder") {
                 rtspStreamer?.let {
                     it.setEncoder(encFps(p), encBitrate(p), encIFrame(p))
                     it.fpsCap = p.streamFpsCap
@@ -1181,7 +1160,7 @@ class BridgeService : Service() {
         wakeHandler.postDelayed(rtspHealthCheck, RTSP_HEALTH_CHECK_MS)
     }
 
-    // fleet (2026-11-20, review b1-06): the ONE way to restart a running stream (command executor only). restart() returns
+    // fleet (2026-11-20, review b1-06): the ONE way to restart a running stream (camera executor only). restart() returns
     // false when the encoder could not be prepared / started - the stream is then STOPPED, and every check that heals a
     // dead stream (health check, dead-stream callbacks) only acts while it runs, so nothing brought it back and HA kept
     // showing the camera ON. Now: camera OFF in HA, flagged, and the dead-stream recovery armed (1-30 s backoff with the
@@ -1231,7 +1210,7 @@ class BridgeService : Service() {
         rtspRecoverAttempts++
         Log.w(TAG, "rtsp stream dead ($reason) — auto-restart #$rtspRecoverAttempts in ${backoff}ms")
         wakeHandler.postDelayed({
-            commandExecutor.submit("rtsp dead-stream retry") {
+            cameraExecutor.submit("rtsp dead-stream retry", once = true) {
                 if (destroyed) return@submit
                 val p = prefs ?: return@submit
                 val r = rtspStreamer ?: return@submit
@@ -1240,7 +1219,7 @@ class BridgeService : Service() {
                     // review b1-06: a stream a failed restart left stopped is started again here (applyCameraState).
                     if (r.isStreaming) restartStream(r, "dead-stream retry #$rtspRecoverAttempts")
                     else if (p.streamEnabled) {
-                        applyCameraState(p)
+                        applyCameraStateNow(p)
                         // Start failed too: next step of the same backoff (onRtspStreamDead keeps its attempt cap).
                         if (rtspStreamer?.isStreaming != true && !destroyed)
                             wakeHandler.post { if (!destroyed) onRtspStreamDead("start failed after a failed restart") }
@@ -1541,7 +1520,7 @@ class BridgeService : Service() {
         }
         if (intent?.action == ACTION_SET_ROTATION) {
             val deg = intent.getIntExtra(EXTRA_ROTATION, 0)
-            commandExecutor.submit {
+            cameraExecutor.submit("manual rotation") {
                 cameraStream?.rotation = deg                    // motion path (live)
                 rtspStreamer?.let { it.rotationOffset = deg; if (it.isStreaming) restartStream(it, "manual rotation") }
                 Log.i(TAG, "manual rotation offset set to $deg deg")
@@ -1549,7 +1528,7 @@ class BridgeService : Service() {
         }
         if (intent?.action == ACTION_ENSURE_CAMERA) {
             val p = prefs ?: Prefs(this).also { prefs = it }
-            commandExecutor.submit {
+            cameraExecutor.submit("ensure camera", once = true) {
                 runCatching {
                     Log.i(TAG, "ensureCamera: serviceEnabled=${p.cameraServiceEnabled} cameraOn=${p.cameraOn} rtsp=${rtspStreamer?.isStreaming} needsRestart=$rtspNeedsRestart motionCam=${cameraStream?.isActive}")
                     if (p.cameraServiceEnabled && p.cameraOn) {
@@ -1561,7 +1540,7 @@ class BridgeService : Service() {
                             Log.i(TAG, "ensureCamera: recovering dead stream — restart")
                             restartStream(r, "ensureCamera")
                         } else {
-                            applyCameraState(p)
+                            applyCameraStateNow(p); retryAfterOpenTimeout()
                         }
                     }
                 }.onFailure { Log.w(TAG, "ensureCamera failed: ${it.message}") }
@@ -1673,6 +1652,7 @@ class BridgeService : Service() {
         dreamObserver = null
         commandExecutor.shutdownNow()
         controlExecutor.shutdownNow()
+        cameraExecutor.shutdownNow()
         // fleet: a clean stop tells HA right away (the broker drops the last will on a clean DISCONNECT).
         publishOfflineBeforeStop()
         mqtt?.let { disconnectBounded(it, 1_000L) }
@@ -1731,8 +1711,14 @@ class BridgeService : Service() {
         // or it starts a stream after it and keeps Camera 0 + port 8554 for this dead instance ('Server creation failed'
         // for the next one). shutdownNow() above interrupted it; wait up to 3 s, then stop - and stop again in case it
         // was still starting when the wait ran out.
-        if (!commandExecutor.awaitTermination(3_000L)) Log.w(TAG, "onDestroy: the command thread did not end within 3 s")
-        rtspStreamer?.stop()
+        // fleet (2026-12-22, review b3-01): a camera thread that does not end is stuck in the camera service; stopping the
+        // stream from here would hang the main thread the same way, so a helper thread does it.
+        val cameraEnded = cameraExecutor.awaitTermination(3_000L)
+        if (cameraEnded) rtspStreamer?.stop()
+        else {
+            Log.w(TAG, "onDestroy: the camera thread did not end within 3 s (${cameraExecutor.busyLine("camera")}) - stopping the stream from a helper thread")
+            rtspStreamer?.let { r -> Thread({ runCatching { r.stop() } }, "portal-ha-camera-stop").also { it.isDaemon = true; it.start() } }
+        }
         runCatching { orientationListener.disable() }
         displayRotationListener?.let { l ->
             runCatching { getSystemService(android.hardware.display.DisplayManager::class.java).unregisterDisplayListener(l) }
@@ -1748,7 +1734,7 @@ class BridgeService : Service() {
         timeoutHandler.removeCallbacks(timeoutRunnable)
         timeoutThread.quitSafely()
         hideCameraOverlay()
-        rtspStreamer?.let { if (it.isStreaming) { Log.w(TAG, "onDestroy: a late stream start - stopping it again"); it.stop() } }
+        if (cameraEnded) rtspStreamer?.let { if (it.isStreaming) { Log.w(TAG, "onDestroy: a late stream start - stopping it again"); it.stop() } }
         CrashRecorder.onServiceStop()   // heartbeat clean=true: this run ended normally
         super.onDestroy()
     }
@@ -2359,12 +2345,12 @@ class BridgeService : Service() {
                 val p = prefs ?: return
                 p.streamAudioEnabled = on
                 Log.i(TAG, "camera: DEBUG_STREAM_AUDIO -> $on (restarting stream)")
-                commandExecutor.submit {
+                cameraExecutor.submit("stream audio") {
                     if (rtspStreamer?.isStreaming == true) {
                         rtspStreamer?.stop()
                         runCatching { Thread.sleep(700) }   // port release, as in restart()
                     }
-                    applyCameraState(p)
+                    applyCameraStateNow(p); retryAfterOpenTimeout()
                 }
             }
         }
@@ -2540,7 +2526,7 @@ class BridgeService : Service() {
                         p.streamRotation = ((intent.getIntExtra("streamRotation", 0) / 90 * 90) % 360 + 360) % 360
                     if (intent.hasExtra("streamAutoRotate")) p.streamAutoRotate = intent.getBooleanExtra("streamAutoRotate", true)
                     if (intent.hasExtra("streamAutoRotateSign")) p.streamAutoRotateSign = intent.getIntExtra("streamAutoRotateSign", 1)
-                    commandExecutor.submit {
+                    cameraExecutor.submit("config rotation") {
                         cameraStream?.rotation = p.streamRotation
                         rtspStreamer?.let { r ->
                             val auto = if (isAloha) displayAutoRotation(p) else r.autoRotation
@@ -2625,7 +2611,7 @@ class BridgeService : Service() {
                     if (id.trim() != p.streamCameraId) {
                         p.streamCameraId = id
                         Log.i(TAG, "config: stream camera '${p.streamCameraId}' (blank = Camera 0)")
-                        commandExecutor.submit {
+                        cameraExecutor.submit("config camera id") {
                             rtspStreamer?.let {
                                 it.cameraId = p.streamCameraId
                                 if (it.isStreaming) restartStream(it, "config camera id")
@@ -2772,8 +2758,10 @@ class BridgeService : Service() {
     //                   still answer, it no longer changes anything.
     //  modern_frontend: (2026-11-21, speed B2 PILOT, default off) the dashboard WebView says Chrome/132 so HA serves its
     //                   modern frontend build (Chromium 131 gets the legacy ES5 one); applied at once with one page reload.
+    //  camera_stuck_restart: (2026-12-22, review b3-01, default off) a camera call that never comes back (3 min, or 3 opens in
+    //                   a row without an answer) ends the Bridge process; same refusals and limit as restart_process (2 a day).
     private val TOGGLES = listOf("fast_reconnect", "fast_lane", "webview_destroy", "burst_pipeline", "mqtt_stale_check", "top_swipe",
-        "intercom_off", "modern_frontend", "raw_sensors", "rtp_fit_mss")
+        "intercom_off", "modern_frontend", "raw_sensors", "rtp_fit_mss", "camera_stuck_restart")
     private fun toggleOn(name: String) = prefs?.toggle(name) == true
     private fun togglesLine(p: Prefs) = "toggles: " + TOGGLES.joinToString(" ") { "$it=${if (p.toggle(it)) "on" else "off"}" }
     /** "<name>:on|off" -> applied line, or an error. */
@@ -2830,7 +2818,7 @@ class BridgeService : Service() {
     }
 
     // Fast lane (toggle fast_lane): the UI commands an alert needs, on their own single thread.
-    private val fastExecutor = WatchedExecutor("portal-ha-cmd-fast")
+    private val fastExecutor = watchedExecutor("portal-ha-cmd-fast")
     private fun isFastLane(topic: String, p: Prefs): Boolean =
         topic == HaDiscovery.navigateCommandTopic(p.deviceId) || topic == HaDiscovery.NAVIGATE_FLEET_TOPIC ||
             topic == HaDiscovery.commandTopic(p.deviceId) || topic == HaDiscovery.showDashboardCommandTopic(p.deviceId) ||
@@ -2842,37 +2830,57 @@ class BridgeService : Service() {
     // trace -> crash/stuck-cmd-<stamp>.txt and self-heal sensor 'failing' (cleared when the task ends). control/set and
     // selfheal/set run on their own thread, so 'status' and 'restart_service' still answer during the hang. A process
     // self-restart after 3 min is NOT built (held: whole-process restarts need Fabio's OK).
-    private var cmdBusyLogged = 0L
-    private var cmdStuckDumped = 0L
-    @Volatile private var cmdStuckFault = false
-    private fun cmdBusyLine(): String {
-        val ms = commandExecutor.busyMs()
-        return if (ms == 0L) "cmd idle" else "cmd busy ${ms / 1000}s on '${commandExecutor.busyLabel}'"
-    }
+    // fleet (2026-12-22, review b3-01): the same look at the camera thread (it no longer blocks commands). A camera service that
+    // never answers can only be left by ending the process: still stuck after 3 min, or 3 opens in a row without an answer
+    // = the restart_process path with its own refusals and its limit of 2 a day - only with the toggle camera_stuck_restart.
+    private val cmdWatch = StuckWatch(60_000L, CMD_STUCK_DUMP_MS)
+    private val cameraWatch = StuckWatch(45_000L, CMD_STUCK_DUMP_MS, CAMERA_STUCK_RESTART_MS)
+    private var cmdFault = ""
+    private var cameraFault = ""
+    private var cameraTimeoutTryMs = 0L
+    private fun cmdBusyLine(): String = commandExecutor.busyLine("cmd")
 
     private fun threadStack(t: Thread?): String =
         t?.stackTrace?.joinToString("\n") { "    at $it" } ?: "    (thread not started)"
 
+    private fun checkThread(ex: WatchedExecutor, watch: StuckWatch, what: String, note: String, fault: String): String {
+        val since = ex.busySince
+        val label = ex.busyLabel
+        val now = android.os.SystemClock.elapsedRealtime()
+        val age = now - since
+        when (watch.step(since, now)) {
+            StuckWatch.Step.LOG -> Log.w(TAG, "$what thread: still in '$label' after ${age / 1000} s")
+            StuckWatch.Step.DUMP -> {
+                val stack = threadStack(ex.thread)
+                CrashRecorder.writeNote(this, note, "$what thread busy ${age / 1000} s in '$label'\n\n$stack\n")
+                Log.e(TAG, "$what thread: STUCK ${age / 1000} s in '$label' - stack saved (crash/$note-*.txt)\n$stack")
+                return "$what thread stuck in '$label' since ${isoTime(System.currentTimeMillis() - age)}"
+            }
+            StuckWatch.Step.FREE -> { Log.i(TAG, "$what thread: free again"); return "" }
+            StuckWatch.Step.RESTART -> restartForCamera("the camera thread hangs in '$label' for ${age / 1000} s")
+            StuckWatch.Step.NONE -> Unit
+        }
+        return fault
+    }
+
     private fun checkCommandThread() {
-        val t = commandExecutor.busySince
-        if (t == 0L) {
-            if (cmdStuckFault) { cmdStuckFault = false; selfHeal?.setExternalFault(null); Log.i(TAG, "command thread: free again") }
-            return
+        cmdFault = checkThread(commandExecutor, cmdWatch, "command", "stuck-cmd", cmdFault)
+        cameraFault = checkThread(cameraExecutor, cameraWatch, "camera", "stuck-camera", cameraFault)
+        val lost = FleetCameraSource.timeoutsInARow
+        val wanted = prefs?.let { it.cameraServiceEnabled && it.cameraOn && it.streamEnabled } == true
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (wanted && lost >= 3 && now - cameraTimeoutTryMs > 60_000L) {
+            cameraTimeoutTryMs = now
+            restartForCamera("$lost camera opens in a row without an answer")
         }
-        val age = android.os.SystemClock.elapsedRealtime() - t
-        val label = commandExecutor.busyLabel
-        if (age > 60_000L && t != cmdBusyLogged) {
-            cmdBusyLogged = t
-            Log.w(TAG, "command thread: still in '$label' after ${age / 1000} s - later commands wait (fast_lane toggle bypasses it for alerts)")
-        }
-        if (age > CMD_STUCK_DUMP_MS && t != cmdStuckDumped) {
-            cmdStuckDumped = t
-            val stack = threadStack(commandExecutor.thread)
-            CrashRecorder.writeNote(this, "stuck-cmd", "command thread busy ${age / 1000} s in '$label'\n\n$stack\n")
-            Log.e(TAG, "command thread: STUCK ${age / 1000} s in '$label' - stack saved (crash/stuck-cmd-*.txt)\n$stack")
-            cmdStuckFault = true
-            selfHeal?.setExternalFault("command thread stuck in '$label' since ${isoTime(System.currentTimeMillis() - age)}")
-        }
+        val faults = listOf(cmdFault, cameraFault, if (wanted && lost >= 2) "camera: $lost opens in a row without an answer" else "").filter { it.isNotEmpty() }
+        selfHeal?.setExternalFault(faults.joinToString("; ").ifEmpty { null })     // the same text again changes nothing there
+    }
+
+    private fun restartForCamera(why: String) {
+        val p = prefs ?: return
+        if (!p.toggle("camera_stuck_restart")) { Log.w(TAG, "camera: $why - only a new process helps (toggle camera_stuck_restart is off)"); return }
+        restartProcess(p, why) { Log.w(TAG, "camera: $it"); publishRaw(controlStatusTopic(p.deviceId), it, 0, retained = false) }
     }
 
     // The session loop waits on this instead of a plain 5 s sleep: a lost / dropped session is noticed at once.
@@ -3147,15 +3155,12 @@ class BridgeService : Service() {
         if (p.cameraServiceEnabled) {
             // Restore desired camera state after an app restart / reboot
             // (commands are no longer retained on the broker, so we do this ourselves).
-            // MUST run on the commandExecutor: every other stream start/stop/restart
-            // is serialized on that single thread, and restart() sleeps OUTSIDE the
-            // applyCameraState lock — calling from the MQTT thread raced the boot
+            // applyCameraState runs on the camera thread: every other stream start/stop/restart
+            // is serialized there (restart() sleeps in the middle) — calling from the MQTT thread raced the boot
             // orientation restart mid-sleep (two servers fought, one leaked the port).
             if (p.cameraOn) {
-                commandExecutor.submit {
-                    Log.i(TAG, "restoring camera ON (persisted desired state)")
-                    applyCameraState(p)
-                }
+                Log.i(TAG, "restoring camera ON (persisted desired state)")
+                applyCameraState(p)
             }
         }
 
@@ -3605,13 +3610,13 @@ class BridgeService : Service() {
             return if (last == 0L) Long.MAX_VALUE else now - last
         }
 
-        // Exactly the app's internal dead-stream restart (onRtspStreamDead), on the command executor
+        // Exactly the app's internal dead-stream restart (onRtspStreamDead), on the camera executor
         // that serializes every stream start/stop. Camera switches and prefs are never touched.
         override fun streamRestart(): String {
-            // review b1-01: say so when the command thread is busy - the restart only runs once that task ends.
-            val busy = commandExecutor.busyMs()
-            val queued = if (busy > 5_000L) " (queued behind '${commandExecutor.busyLabel}', busy ${busy / 1000} s)" else ""
-            commandExecutor.submit("self-heal stream restart") {
+            // review b1-01: say so when the camera thread is busy - the restart only runs once that task ends.
+            val busy = cameraExecutor.busyMs()
+            val queued = if (busy > 5_000L) " (queued behind '${cameraExecutor.busyLabel}', busy ${busy / 1000} s)" else ""
+            cameraExecutor.submit("self-heal stream restart", once = true) {
                 val p = prefs ?: return@submit
                 if (!(p.cameraServiceEnabled && p.cameraOn && p.streamEnabled)) return@submit
                 val r = rtspStreamer
@@ -3621,7 +3626,7 @@ class BridgeService : Service() {
                     restartStream(r, "self-heal")
                 } else {
                     Log.w(TAG, "rtsp: self-heal start (stream wanted but not running)")
-                    applyCameraState(p)
+                    applyCameraStateNow(p); retryAfterOpenTimeout()
                 }
             }
             return "restarted the RTSP streamer$queued"
@@ -3807,9 +3812,9 @@ class BridgeService : Service() {
 
     private fun publishCapabilities(p: Prefs) {
         val json = "{\"control\":[\"restart_stream\",\"restart_service\",\"restart_process\",\"reload\",\"sendspin_buffer_kb\",\"wifi_perf_lock\",\"toggle\",\"toggles\",\"status\"," +
-            "\"rtsp_status\",\"rtsp_max_age_ms\",\"music_status\",\"settings_unlock\",\"sendspin_codec\"]," +
+            "\"rtsp_status\",\"rtsp_max_age_ms\",\"music_status\",\"camera_test\",\"settings_unlock\",\"sendspin_codec\"]," +
             "\"selfheal\":[\"ON\",\"OFF\",\"status\",\"tick\",\"test\",\"helper\",\"strict\"]," +
-            "\"features\":[\"camera_revive\",\"mqtt_publisher\",\"exit_dump\",\"webview_retry\",\"net_diet\",\"camera_encoder\",\"rtsp_auth\",\"photo_hold\"]," +
+            "\"features\":[\"camera_revive\",\"mqtt_publisher\",\"exit_dump\",\"webview_retry\",\"net_diet\",\"camera_encoder\",\"rtsp_auth\",\"photo_hold\",\"camera_thread\"]," +
             "\"version\":\"${BuildConfig.VERSION_NAME}\",\"since\":\"2026-11-09\"}"
         publishRaw(capabilitiesTopic(p.deviceId), json, 1, retained = true)
     }
@@ -3817,12 +3822,46 @@ class BridgeService : Service() {
     private fun bridgeStatusExtras(): String =
         "${FleetCameraSource.status()} | revive attempts=$reviveAttempts last='$reviveLast' | ${presenceMonitor?.status() ?: "presence: off"} | " +
             "${pubStatus()} | wifiPerfLock pref=${prefs?.wifiPerfLock} held=${wifiPerfLock?.isHeld == true} | webview failedFor=${DashboardActivity.loadFailedForMs() / 1000}s | " +
-            "${DashboardActivity.webPauseStatus()} | dial=${dialServer != null} | ${cmdBusyLine()} | " +
+            "${DashboardActivity.webPauseStatus()} | dial=${dialServer != null} | ${cmdBusyLine()} | ${cameraExecutor.busyLine("camera")} | " +
             "mqtt connect_fails=${mqttConnectFailures.get()} connect_timeouts=${mqttConnectTimeouts.get()} republish_folded=${republishSkipped.get()} | " +
             "rtsp restart_fails=${rtspRestartFails.get()} start_fails=${rtspStreamer?.startFailures ?: 0} last_start_failure='${rtspStreamer?.lastStartFailure ?: ""}' " +
             "enc_fps=${rtspStreamer?.encoderFps ?: -1} | restarts service='${prefs?.restartTimes("service") ?: ""}' process='${prefs?.restartTimes("process") ?: ""}' | " +
             "page_probe='${DashboardActivity.lastPageProbe}' | ${sendspinPlayer?.statusLine() ?: "music off"} | " +
             "${SettingsLock.status(this)} | ${prefs?.let { togglesLine(it) } ?: ""}"
+
+    /** Ends our process (control/set restart_process, or the camera watch with a [why]); refuses during a call etc., 2 a day. */
+    private fun restartProcess(p: Prefs, why: String, say: (String) -> Unit) {
+        // fleet (2026-11-21, review b2-05 / b3-02 / b4-08; Fabio: yes, pilot first): end OUR process (never a
+        // force-stop: alarms + the sticky restart survive). Android restarts the sticky service (~1 s) and an alarm
+        // at +10 s starts it as a backup; the process-death path (scheduleRestartFront + camera revive) brings the
+        // dashboard and the camera back, with the screen left dark. Same refusals as restart_service; 2 a day.
+        val busy = when {
+            inCall || ringing -> "a call"
+            TvAppActivity.isShowing() -> "a cast is showing"
+            intercom?.isTalking() == true -> "the intercom is in use"
+            keepAlive?.isPaused() == true -> "the Ava keep-alive is paused (a setup is running)"
+            else -> null
+        }
+        if (busy != null) { say("restart_process refused - $busy"); return }
+        p.takeRestartSlot("process", 2, 24 * 3_600_000L)?.let { say("restart_process refused - $it"); return }
+        say("restart_process${if (why.isEmpty()) "" else " because $why"}: ending the Bridge process in 2 s (pid ${android.os.Process.myPid()}); Android restarts the service, the camera revive brings the dashboard back")
+        val app = applicationContext
+        runCatching {
+            val pi = PendingIntent.getForegroundService(app, RESTART_PROCESS_ALARM_RC,
+                Intent(app, BridgeService::class.java).setAction(ACTION_REVIVE),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            app.getSystemService(AlarmManager::class.java)
+                ?.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, android.os.SystemClock.elapsedRealtime() + 10_000L, pi)
+        }.onFailure { Log.w(TAG, "control: restart_process backup alarm failed: ${it.message}") }
+        CrashRecorder.markRequestedExit(app, if (why.isEmpty()) "restart_process via MQTT control/set" else "restart_process: $why")
+        Handler(Looper.getMainLooper()).postDelayed({
+            runCatching { publishOfflineBeforeStop() }
+            Handler(Looper.getMainLooper()).postDelayed({
+                Log.w(TAG, "control: restart_process - ending pid ${android.os.Process.myPid()} now")
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }, 800L)
+        }, 1_200L)
+    }
 
     private fun handleControlCommand(payload: String, p: Prefs) {
         val cmd = payload.trim().lowercase()
@@ -3833,14 +3872,14 @@ class BridgeService : Service() {
             cmd == "restart_stream" -> {
                 if (!(p.cameraServiceEnabled && p.cameraOn && p.streamEnabled)) { say("restart_stream refused - the camera/stream is switched off"); return }
                 if (inCall || ringing) { say("restart_stream refused - a call"); return }
-                // control/set runs on its own thread (review b1-01); the camera work stays on the command thread that
+                // control/set runs on its own thread (review b1-01); the camera work goes to the camera thread that
                 // serializes every stream start / stop. The reply comes when it has run.
-                if (commandExecutor.busyMs() > 5_000L) say("restart_stream queued - ${cmdBusyLine()}")
-                commandExecutor.submit("control restart_stream") {
+                if (cameraExecutor.busyMs() > 5_000L) say("restart_stream queued - ${cameraExecutor.busyLine("camera")}")
+                cameraExecutor.submit("control restart_stream", once = true) {
                     val r = rtspStreamer
                     val ok = if (r != null && r.isStreaming) { rtspNeedsRestart = false; restartStream(r, "control restart_stream") }
                              else {
-                                 applyCameraState(p)
+                                 applyCameraStateNow(p)
                                  (rtspStreamer?.isStreaming == true).also { started ->
                                      if (!started && !destroyed) wakeHandler.post { if (!destroyed) onRtspStreamDead("restart_stream: start failed") }
                                  }
@@ -3868,37 +3907,18 @@ class BridgeService : Service() {
                     }.onFailure { Log.w(TAG, "control: restart_service failed: ${it.message}") }
                 }, 1_500L)
             }
-            cmd == "restart_process" -> {
-                // fleet (2026-11-21, review b2-05 / b3-02 / b4-08; Fabio: yes, pilot first): end OUR process (never a
-                // force-stop: alarms + the sticky restart survive). Android restarts the sticky service (~1 s) and an alarm
-                // at +10 s starts it as a backup; the process-death path (scheduleRestartFront + camera revive) brings the
-                // dashboard and the camera back, with the screen left dark. Same refusals as restart_service; 2 a day.
-                val busy = when {
-                    inCall || ringing -> "a call"
-                    TvAppActivity.isShowing() -> "a cast is showing"
-                    intercom?.isTalking() == true -> "the intercom is in use"
-                    keepAlive?.isPaused() == true -> "the Ava keep-alive is paused (a setup is running)"
-                    else -> null
+            cmd == "restart_process" -> restartProcess(p, "") { say(it) }
+            // Tests of the camera thread (review b3-01), one shot, never kept: the next camera open loses its answer / blocks
+            // like a hung camera service. The camera of this Portal is away meanwhile.
+            cmd.startsWith("camera_test:") -> {
+                val a = cmd.substringAfter(':')
+                val s = a.substringAfter(':', "").toIntOrNull() ?: 0
+                when {
+                    a == "lost" -> FleetCameraSource.testLost = true
+                    a.startsWith("block:") && s in 5..300 -> FleetCameraSource.testBlockS = s
+                    else -> { say("camera_test: use lost | block:<5..300 s>"); return }
                 }
-                if (busy != null) { say("restart_process refused - $busy"); return }
-                p.takeRestartSlot("process", 2, 24 * 3_600_000L)?.let { say("restart_process refused - $it"); return }
-                say("restart_process: ending the Bridge process in 2 s (pid ${android.os.Process.myPid()}); Android restarts the service, the camera revive brings the dashboard back")
-                val app = applicationContext
-                runCatching {
-                    val pi = PendingIntent.getForegroundService(app, RESTART_PROCESS_ALARM_RC,
-                        Intent(app, BridgeService::class.java).setAction(ACTION_REVIVE),
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-                    app.getSystemService(AlarmManager::class.java)
-                        ?.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, android.os.SystemClock.elapsedRealtime() + 10_000L, pi)
-                }.onFailure { Log.w(TAG, "control: restart_process backup alarm failed: ${it.message}") }
-                CrashRecorder.markRequestedExit(app, "restart_process via MQTT control/set")
-                Handler(Looper.getMainLooper()).postDelayed({
-                    runCatching { publishOfflineBeforeStop() }
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        Log.w(TAG, "control: restart_process - ending pid ${android.os.Process.myPid()} now")
-                        android.os.Process.killProcess(android.os.Process.myPid())
-                    }, 800L)
-                }, 1_200L)
+                say("camera_test:$a armed for the next camera open (send restart_stream)")
             }
             cmd == "reload" -> {
                 // fleet (2026-11-22, review b5-05): one full load of the kiosk's page; waits while a navigate page shows.
@@ -4293,13 +4313,25 @@ class BridgeService : Service() {
         }
     }
 
-    // Single authority for Camera 0 ownership. RTSP streaming and motion are
-    // mutually exclusive (each opens the camera directly). Every caller must be
-    // on the single-threaded commandExecutor — restart()'s stop/sleep/start runs
-    // OUTSIDE this lock, so only executor serialization prevents two servers
-    // fighting over port 8554. @Synchronized kept as a belt.
-    @Synchronized
+    /** Any thread: brings the camera to what the switches say when its turn comes (one waiting request is enough). */
     private fun applyCameraState(p: Prefs) {
+        cameraExecutor.submit("apply camera state", once = true) {
+            runCatching { applyCameraStateNow(p); retryAfterOpenTimeout() }.onFailure { Log.w(TAG, "camera state: ${it.message}") }
+        }
+    }
+
+    // fleet (2026-12-22, review b3-01): a start that gave up on a camera without an answer is tried again by the dead-stream
+    // recovery; before, the call simply never came back. (A refused open is not touched: its own paths handle it.)
+    private fun retryAfterOpenTimeout() {
+        val r = rtspStreamer ?: return
+        if (r.openTimedOut && !r.isStreaming && !destroyed) wakeHandler.post { if (!destroyed) onRtspStreamDead("camera open: no answer") }
+    }
+
+    // Single authority for Camera 0 ownership. RTSP streaming and motion are
+    // mutually exclusive (each opens the camera directly). Runs on the camera
+    // thread ONLY: that serialization alone prevents two servers fighting over
+    // port 8554 (no lock: a hung camera call would hold it against everybody else).
+    private fun applyCameraStateNow(p: Prefs) {
         val on = p.cameraServiceEnabled && p.cameraOn
         when {
             on && p.streamEnabled -> {
@@ -4401,7 +4433,7 @@ class BridgeService : Service() {
         Log.i(TAG, "orientation commit: snapped=$snapped -> auto=$auto (offset=${r.rotationOffset}, was=${r.autoRotation})")
         if (auto == r.autoRotation) return   // no actual change — leave the stream alone
         r.autoRotation = auto
-        commandExecutor.submit("orientation restart") {
+        cameraExecutor.submit("orientation restart", once = true) {
             if (r.isStreaming) restartStream(r, "orientation")
         }
     }
@@ -4445,7 +4477,7 @@ class BridgeService : Service() {
     private fun commitDisplayRotation(why: String) {
         val p = prefs ?: return
         lastDisplayRotation = currentDisplayRotation()
-        commandExecutor.submit {
+        cameraExecutor.submit("display rotation", once = true) {
             val r = rtspStreamer ?: return@submit
             val auto = displayAutoRotation(p)
             if (auto == r.autoRotation) return@submit
@@ -5605,7 +5637,7 @@ class BridgeService : Service() {
             val p = prefs ?: return@postDelayed
             if (destroyed || !(p.cameraServiceEnabled && p.cameraOn && p.streamEnabled) || rtspStreamer?.isStreaming == true) return@postDelayed
             Log.i(TAG, "camera: not streaming 12 s after the service start - restoring it (broker not needed)")
-            commandExecutor.submit { runCatching { applyCameraState(p) } }
+            applyCameraState(p)
         }, 12_000L)
     }
 
