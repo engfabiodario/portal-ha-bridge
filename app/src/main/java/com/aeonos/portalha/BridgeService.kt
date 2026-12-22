@@ -1370,8 +1370,11 @@ class BridgeService : Service() {
             .also {
                 it.attachSoundMonitor(if (coexist) null else soundMonitor)
                 it.setOnDemandCapture(coexist)
-                val ro = AnnounceOrbOverlay(this, blue = true, interactive = false, aside = true)
+                val ro = AnnounceOrbOverlay(this, blue = true, interactive = false)
                 receiveOrb = ro
+                // fleet: a call = the circle on the left beside the call page's name and buttons; everything else = an
+                // announcement: in the middle of the dimmed screen (Fabio, 2026-12-21).
+                fun aim() { val call = intercom?.rxCall == true; ro.setAside(call, if (call) null else "Announcement") }
                 it.onReceiveStart = {
                     ScreenControl.wake(this); lastActivityMs = System.currentTimeMillis()
                     // An announcement plays on STREAM_MUSIC and boosts that stream to the
@@ -1382,12 +1385,14 @@ class BridgeService : Service() {
                     sendspinPlayer?.muteForSystem(true)
                     dlnaRenderer?.pauseForSystem()
                     if (twoWayChannelOpen) { twoWayOrb?.setLive(true); lastTwoWayActivityMs = System.currentTimeMillis() }
-                    else { ro.show(); ro.setLive(true) }
+                    else { aim(); ro.show(); ro.setLive(true) }
                 }
                 it.onReceiveLevel = { lvl ->
                     if (twoWayChannelOpen) { twoWayOrb?.setLevel(lvl); lastTwoWayActivityMs = System.currentTimeMillis() }
-                    else ro.setLevel(lvl)
+                    else { aim(); if (!ro.isShown) ro.show(); ro.setLevel(lvl) }   // hidden by a gap in the frames = back
                 }
+                // An announcement's circle goes right after its last word; a call keeps it over a short gap.
+                it.onReceiveTail = { if (!twoWayChannelOpen && intercom?.rxCall == false) ro.hide() }
                 it.onReceiveEnd = {
                     intercomReceiving = false
                     sendspinPlayer?.muteForSystem(false)
@@ -2268,7 +2273,7 @@ class BridgeService : Service() {
                         val vol = currentVolumePercent()
                         if (vol != lastVolumePercent) {
                             lastVolumePercent = vol
-                            publishRaw(HaDiscovery.volumeStateTopic(p.deviceId), vol.toString(), 1)
+                            publishRaw(HaDiscovery.volumeStateTopic(p.deviceId), vol.toString(), 1, retained = true)   // fleet: kept, or HA reads an old value after its restart
                         }
                     }
                     "android.media.STREAM_MUTE_CHANGED_ACTION" -> publishVolumeMuteState(p)
@@ -3469,7 +3474,7 @@ class BridgeService : Service() {
 
     private fun pollChangedStates(p: Prefs) {
         val vol = currentVolumePercent()
-        if (vol != lastVolumePercent) { lastVolumePercent = vol; publishRaw(HaDiscovery.volumeStateTopic(p.deviceId), vol.toString(), 1) }
+        if (vol != lastVolumePercent) { lastVolumePercent = vol; publishRaw(HaDiscovery.volumeStateTopic(p.deviceId), vol.toString(), 1, retained = true) }
 
         val muted = getSystemService(AudioManager::class.java).isStreamMute(AudioManager.STREAM_MUSIC)
         if (muted != lastVolumeMuted) publishVolumeMuteState(p)

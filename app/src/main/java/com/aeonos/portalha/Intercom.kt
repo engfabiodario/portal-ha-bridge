@@ -42,6 +42,8 @@ class Intercom(
     private val publish: (topic: String, payload: ByteArray, qos: Int, retained: Boolean) -> Unit
 ) {
     companion object {
+        const val CALL_SENDER = "phone-"        // fleet: portal_call.py's sender names
+        private const val PLAY_TAIL_MS = 450L   // fleet: no frame for this long = the message is over (PLAY_IDLE_MS is unchanged)
         private const val TAG = "PortalHA"
         const val PRESENCE_PREFIX = "portal/intercom/presence/"
         const val LOCK_TOPIC = "portal/intercom/lock"
@@ -289,6 +291,7 @@ class Intercom(
         // Keep latency low: if frames back up (a burst, or playback briefly behind),
         // drop the oldest so we don't drift further and further behind the speaker.
         while (playQueue.size >= MAX_QUEUED_FRAMES) playQueue.poll()
+        rxCall = sender.startsWith(CALL_SENDER)
         playQueue.offer(payload)
     }
 
@@ -296,6 +299,11 @@ class Intercom(
     @Volatile var onReceiveStart: (() -> Unit)? = null
     @Volatile var onReceiveLevel: ((Int) -> Unit)? = null
     @Volatile var onReceiveEnd: (() -> Unit)? = null
+    // fleet (2026-12-21): the last frame has been played (the volume and the music come back later, after PLAY_IDLE_MS).
+    @Volatile var onReceiveTail: (() -> Unit)? = null
+    // fleet: what arrives now is a phone CALL (portal_call.py sends as "phone-<name>"), not an announcement.
+    @Volatile var rxCall = false
+        private set
     private val playQueue = LinkedBlockingQueue<ByteArray>()
     private val playRunning = AtomicBoolean(false)
     private var playThread: Thread? = null
@@ -341,7 +349,10 @@ class Intercom(
         try {
             while (playRunning.get()) {
                 val frame = try {
-                    playQueue.poll(PLAY_IDLE_MS, TimeUnit.MILLISECONDS)
+                    playQueue.poll(PLAY_TAIL_MS, TimeUnit.MILLISECONDS) ?: run {
+                        if (boosted) onReceiveTail?.invoke()
+                        playQueue.poll(PLAY_IDLE_MS - PLAY_TAIL_MS, TimeUnit.MILLISECONDS)
+                    }
                 } catch (e: InterruptedException) { break }
 
                 if (frame == null) {
