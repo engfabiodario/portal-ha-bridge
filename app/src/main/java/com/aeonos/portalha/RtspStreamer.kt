@@ -15,6 +15,8 @@ import com.aeonos.portalha.rtspserver.IpType
 class RtspStreamer(private val context: Context, private val port: Int = 8554) : ConnectChecker {
 
     companion object {
+        /** Encoder rate / bitrate can change without a restart (not on MediaTek = Echo Show, see setEncoderLive). */
+        val LIVE_RATE = !android.os.Build.HARDWARE.startsWith("mt", true) && !android.os.Build.DEVICE.equals("crown", true)
         private const val TAG = "PortalHA"
         /** RootEncoder 2.4.6 always configures CBR when the codec supports it (see [start]). */
         const val EFFECTIVE_MODE = "cbr"
@@ -156,6 +158,15 @@ class RtspStreamer(private val context: Context, private val port: Int = 8554) :
             lastFrameElapsed = 0L
             startedElapsed = android.os.SystemClock.elapsedRealtime()
             encoderFps = -1
+            // fleet (2026-12-23): the picture-rate limit (see FrameGate); before the encoder surface is attached.
+            // LIVE_RATE devices: the encoder is configured for 30/s and slowed down by the gate (key frames by time);
+            // the Echo Show's MediaTek encoder needs the real rate (it shares the bitrate out per picture).
+            val g = FrameGate.install(s.getGlInterface())
+            val encRate = if (g != null && LIVE_RATE) FrameGate.FULL else fps
+            g?.fps = fps
+            if (g != null && LIVE_RATE) { g.requestKey = { s.requestKeyframe() }; g.keyEveryNs = iFrameS * 1_000_000_000L }
+            gate = g
+            video.cameraFps = fps
             s.setFpsListener { f -> encoderFps = f; lastFrameElapsed = android.os.SystemClock.elapsedRealtime() }
             // Pass the LANDSCAPE capture dims + rotation; prepareVideo swaps the
             // ENCODER size itself for 90/270 (don't pre-swap — that double-swaps).
@@ -199,9 +210,9 @@ class RtspStreamer(private val context: Context, private val port: Int = 8554) :
                 val level = if (w * h > 921_600) MediaCodecInfo.CodecProfileLevel.AVCLevel4
                             else MediaCodecInfo.CodecProfileLevel.AVCLevel31
                 val br = if (w * h > 921_600) maxOf(bitrate, 3_000_000) else bitrate
-                if (s.prepareVideo(w, h, br, fps, iFrameS, rot, profile, level)) return true
+                if (s.prepareVideo(w, h, br, encRate, iFrameS, rot, profile, level)) return true
                 Log.w(TAG, "Constrained-Baseline prepare failed at ${w}x$h; using encoder default profile")
-                return s.prepareVideo(w, h, br, fps, iFrameS, rot)
+                return s.prepareVideo(w, h, br, encRate, iFrameS, rot)
             }
             var videoOk = prepare(encW, encH)
             if (!videoOk && fullSensor) {
@@ -228,12 +239,6 @@ class RtspStreamer(private val context: Context, private val port: Int = 8554) :
             // Frigate takes the Portal's sound from Ava's mic stream, so this one carries silence nearly always.
             val audioOk = s.prepareAudio(16000, false, 32_000)
             if (videoOk && audioOk) {
-                // fleet (2026-11-15): render fps cap - OFF by default. The 21bb2cf6 pilot (Coffee Area, Portal+) streamed
-                // NO video with it on: RootEncoder 2.4.6 GlStreamInterface.draw() returns early on a frame FpsLimiter
-                // skips, BEFORE MainRender.updateFrame() (SurfaceTexture.updateTexImage) - a skipped camera buffer is
-                // never consumed, the camera's buffer queue fills and frames stop for good (no SPS/PPS ever encoded).
-                // Kept only as an opt-in experiment (camera_encoder {"fps_cap": true}).
-                if (fpsCap) runCatching { s.forceFpsLimit(true) }.onFailure { Log.w(TAG, "forceFpsLimit failed: ${it.message}") }
                 s.startStream()
                 isStreaming = true
                 if (fullSensor) {
@@ -292,11 +297,29 @@ class RtspStreamer(private val context: Context, private val port: Int = 8554) :
         baseFps = fps; baseBitrate = bitrate; baseIFrameS = iFrameS
     }
 
-    /** Opt-in render fps cap (see start): DANGEROUS on RootEncoder 2.4.6, default false. Applies at the next start. */
-    @Volatile var fpsCap = false
+    private var gate: FrameGate? = null
 
-    /** What the running (or next) encoder uses: "fps=10 bitrate=1200000 iframe_s=2". */
-    fun encoderLine(): String = "fps=$baseFps bitrate=$baseBitrate iframe_s=$baseIFrameS fps_cap=$fpsCap batch_flush=${com.aeonos.portalha.rtspserver.FleetServerClient.batchFlush}"
+    /**
+     * fleet (2026-12-23): new picture rate / bitrate on the RUNNING stream, no restart (clients keep their session).
+     * false = not possible here (not streaming, no gate, a camera that starts at its own size, or MediaTek: the Echo
+     * Show's encoder shares the bitrate out per picture at the rate it was STARTED with) - the caller restarts instead.
+     */
+    fun setEncoderLive(fps: Int, bitrate: Int): Boolean {
+        val s = stream ?: return false
+        val g = gate ?: return false
+        if (!isStreaming || !LIVE_RATE || (cameraId.isNotBlank() && cameraId != "0")) return false
+        return runCatching {
+            s.setVideoBitrateOnFly(bitrate)
+            g.fps = fps
+            s.requestKeyframe()   // a viewer that just opened gets its first picture at once
+            baseFps = fps; baseBitrate = bitrate
+            Log.i(TAG, "RTSP encoder live: ${encoderLine()}")
+            true
+        }.getOrElse { Log.w(TAG, "live encoder change failed: ${it.message}"); false }
+    }
+
+    /** What the running (or next) encoder uses: "fps=10 bitrate=1200000 iframe_s=2 gate=<sent>/<camera pictures> out_fps=<last second>". */
+    fun encoderLine(): String = "fps=$baseFps bitrate=$baseBitrate iframe_s=$baseIFrameS gate=${gate?.let { "${it.passed}/${it.passed + it.dropped}" } ?: "none"} out_fps=$encoderFps batch_flush=${com.aeonos.portalha.rtspserver.FleetServerClient.batchFlush}"
 
     fun stop() {
         isStreaming = false
@@ -308,6 +331,7 @@ class RtspStreamer(private val context: Context, private val port: Int = 8554) :
         // configured OMX encoder + AAC encoder waiting for the garbage collector.
         if (s != null) runCatching { s.release() }.onFailure { Log.w(TAG, "RTSP release: ${it.message}") }
         stream = null
+        gate = null
         Log.i(TAG, "RTSP streaming stopped")
     }
 

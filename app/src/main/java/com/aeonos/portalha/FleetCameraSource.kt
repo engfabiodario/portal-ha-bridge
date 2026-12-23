@@ -24,6 +24,8 @@ class FleetCameraSource(context: Context) : VideoSource() {
 
     private val camera = Camera2ApiManager(context).also { it.setCameraCallbacks(openLog) }
     private var surface: Surface? = null
+    /** fleet (2026-12-23): rate asked of the camera (the encoder may be configured for another one); 0 = the encoder's. */
+    @Volatile var cameraFps = 0
     @Volatile var bufferSize = "?"
         private set
 
@@ -42,7 +44,7 @@ class FleetCameraSource(context: Context) : VideoSource() {
             bufferSize = "${bw}x$bh"
             surfaceTexture.setDefaultBufferSize(bw, bh)
             surface = Surface(surfaceTexture)
-            camera.prepareCamera(surface, fps)
+            camera.prepareCamera(surface, if (cameraFps > 0) cameraFps else fps)
             camera.openCameraFacing(CameraHelper.Facing.FRONT)
         }
     }

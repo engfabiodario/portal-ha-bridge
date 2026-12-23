@@ -1038,10 +1038,12 @@ class BridgeService : Service() {
     // MQTT portal/<id>/config/camera_encoder/set (not an HA entity; or DEBUG_CONFIG --es cameraEncoder):
     //   JSON, any subset: {"fps":10,"bitrate":1200000,"iframe_s":2,"mode":"cbr"|"vbr"}  -> persisted, ONE stream restart
     //   "status" -> reply only;  "reset" -> the defaults (10 fps, 1.2 Mbit/s, 2 s, vbr requested, both toggles off)
-    //   Opt-in toggles (after the 21bb2cf6 no-video pilot), both default false = old behaviour:
-    //     "fps_cap": true|false      RootEncoder render fps cap (forceFpsLimit) - stream restart; known to stall 2.4.6
+    //   fleet (2026-12-23): fps is a REAL limit now (FrameGate) and fps / bitrate change live, without a stream restart
+    //   (Echo Shows and iframe_s: one restart). "boost_s": 1..600 with fps / bitrate = only for that long (never below the
+    //   stored values, not stored, refused where it would need a restart); 0 ends it.
+    //   Opt-in toggle, default false = old behaviour:
     //     "batch_flush": true|false  RTSP TCP: flush when the queue drains instead of per packet - live, no restart
-    // Reply (not retained) on portal/<id>/config/camera_encoder/status. Ranges: fps 5..30, bitrate 250000..6000000,
+    // Reply (not retained) on portal/<id>/config/camera_encoder/status. Ranges: fps 5..30, bitrate 100000..6000000,
     // iframe_s 1..10. 'vbr' is stored but RootEncoder 2.4.6 configures CBR whenever the codec supports it: the reply
     // names the effective mode.
     // fleet (2026-11-21, review a3-02): RTSP login. Payload JSON {"user":"..","password":".."} | "off" | "status".
@@ -1099,13 +1101,29 @@ class BridgeService : Service() {
 
     private fun cameraEncoderTopic(deviceId: String) = "portal/$deviceId/config/camera_encoder/set"
     private fun cameraEncoderStatusTopic(deviceId: String) = "portal/$deviceId/config/camera_encoder/status"
-    private fun encFps(p: Prefs) = p.streamFps.coerceIn(5, 30)
-    private fun encBitrate(p: Prefs) = p.streamBitrate.coerceIn(250_000, 6_000_000)
+    @Volatile private var boostUntilMs = 0L
+    private var boostFps = 0
+    private var boostBitrate = 0
+    private val boostOn get() = boostUntilMs > android.os.SystemClock.elapsedRealtime()
+    private val boostEnd = Runnable { commandExecutor.submit { prefs?.let { applyEncoderNow(it) } } }
+    private fun encFps(p: Prefs) = p.streamFps.coerceIn(5, 30).let { if (boostOn) maxOf(it, boostFps) else it }
+    private fun encBitrate(p: Prefs) = p.streamBitrate.coerceIn(100_000, 6_000_000).let { if (boostOn) maxOf(it, boostBitrate) else it }
+
+    /** Command executor only. Live when the device can, else one stream restart. Returns how. */
+    private fun applyEncoderNow(p: Prefs, restart: Boolean = false): String {
+        val r = rtspStreamer ?: return "stored"
+        if (!restart && r.setEncoderLive(encFps(p), encBitrate(p))) return "live"
+        r.setEncoder(encFps(p), encBitrate(p), encIFrame(p))
+        if (!r.isStreaming) return "stored"
+        restartStream(r, "camera encoder")
+        return "stream restarted once"
+    }
     private fun encIFrame(p: Prefs) = p.streamIFrameS.coerceIn(1, 10)
 
     private fun cameraEncoderStatus(p: Prefs, note: String = ""): String =
         "cameraencoder: fps=${encFps(p)} bitrate=${encBitrate(p)} iframe_s=${encIFrame(p)} mode=${p.streamBitrateMode} " +
-            "fps_cap=${p.streamFpsCap} batch_flush=${p.rtspBatchFlush} " +
+            "batch_flush=${p.rtspBatchFlush} live=${RtspStreamer.LIVE_RATE} " +
+            (if (boostOn) "boost=${(boostUntilMs - android.os.SystemClock.elapsedRealtime()) / 1000}s " else "") +
             "effective_mode=${RtspStreamer.EFFECTIVE_MODE} running=${rtspStreamer?.let { if (it.isStreaming) it.encoderLine() else "stopped" } ?: "none"}" +
             if (note.isNotEmpty()) " | $note" else ""
 
@@ -1113,43 +1131,56 @@ class BridgeService : Service() {
         val cmd = payload.trim()
         var note = ""
         var changed = false
+        var restart = false
         when {
             cmd.equals("status", true) || cmd.isEmpty() -> {}
             cmd.equals("reset", true) -> {
+                restart = p.streamIFrameS != 2
                 changed = p.streamFps != 10 || p.streamBitrate != 1_200_000 || p.streamIFrameS != 2
-                changed = changed || p.streamFpsCap
                 p.streamFps = 10; p.streamBitrate = 1_200_000; p.streamIFrameS = 2; p.streamBitrateMode = "vbr"
-                p.streamFpsCap = false; p.rtspBatchFlush = false
+                p.rtspBatchFlush = false
                 com.aeonos.portalha.rtspserver.FleetServerClient.batchFlush = false
                 note = "reset to the defaults"
             }
             cmd.startsWith("{") -> {
                 val o = runCatching { org.json.JSONObject(cmd) }.getOrNull()
                 if (o == null) note = "refused: not valid JSON"
-                else {
+                else if (o.has("boost_s")) {
+                    val sec = o.optInt("boost_s", -1); val f = o.optInt("fps", 0); val b = o.optInt("bitrate", 0)
+                    if (sec !in 0..600 || f !in 0..30 || b !in 0..6_000_000) note = "refused: boost_s 0..600, fps 0..30, bitrate 0..6000000"
+                    else if (!RtspStreamer.LIVE_RATE) note = "refused: this device can only change it with a stream restart"
+                    else {
+                        boostFps = f; boostBitrate = b
+                        boostUntilMs = if (sec == 0) 0L else android.os.SystemClock.elapsedRealtime() + sec * 1000L
+                        wakeHandler.removeCallbacks(boostEnd)
+                        if (sec > 0) wakeHandler.postDelayed(boostEnd, sec * 1000L + 50L)
+                        changed = true; note = if (sec > 0) "boost for $sec s" else "boost ended"
+                    }
+                } else {
                     val bad = mutableListOf<String>()
                     var fps = p.streamFps; var br = p.streamBitrate; var ifr = p.streamIFrameS; var mode = p.streamBitrateMode
-                    var cap = p.streamFpsCap; var batch = p.rtspBatchFlush
+                    var batch = p.rtspBatchFlush
                     fun flag(k: String, cur: Boolean): Boolean {
                         val v = o.opt(k)
                         return when (v) { is Boolean -> v; "true", "on", "ON" -> true; "false", "off", "OFF" -> false
                             else -> { bad += "$k (true|false)"; cur } }
                     }
-                    if (o.has("fps_cap")) cap = flag("fps_cap", cap)
+                    if (o.has("fps_cap")) bad += "fps_cap (removed 2026-12-23: fps is a real limit now)"
                     if (o.has("batch_flush")) batch = flag("batch_flush", batch)
                     if (o.has("fps")) o.optInt("fps", -1).let { if (it in 5..30) fps = it else bad += "fps (5..30)" }
-                    if (o.has("bitrate")) o.optInt("bitrate", -1).let { if (it in 250_000..6_000_000) br = it else bad += "bitrate (250000..6000000)" }
+                    if (o.has("bitrate")) o.optInt("bitrate", -1).let { if (it in 100_000..6_000_000) br = it else bad += "bitrate (100000..6000000)" }
                     if (o.has("iframe_s")) o.optInt("iframe_s", -1).let { if (it in 1..10) ifr = it else bad += "iframe_s (1..10)" }
                     if (o.has("mode")) o.optString("mode").lowercase().let { if (it == "cbr" || it == "vbr") mode = it else bad += "mode (cbr|vbr)" }
                     if (bad.isNotEmpty()) note = "refused: bad ${bad.joinToString(", ")} - nothing changed"
                     else {
-                        changed = fps != p.streamFps || br != p.streamBitrate || ifr != p.streamIFrameS || cap != p.streamFpsCap
+                        changed = fps != p.streamFps || br != p.streamBitrate || ifr != p.streamIFrameS
+                        restart = ifr != p.streamIFrameS
                         if (batch != p.rtspBatchFlush) {   // live, no restart
                             p.rtspBatchFlush = batch
                             com.aeonos.portalha.rtspserver.FleetServerClient.batchFlush = batch
                             if (!changed) note = "batch_flush=$batch applied live"
                         }
-                        p.streamFps = fps; p.streamBitrate = br; p.streamIFrameS = ifr; p.streamBitrateMode = mode; p.streamFpsCap = cap
+                        p.streamFps = fps; p.streamBitrate = br; p.streamIFrameS = ifr; p.streamBitrateMode = mode
                         if (changed) note = "applied" else if (note.isEmpty()) note = "unchanged"
                     }
                 }
@@ -1158,12 +1189,8 @@ class BridgeService : Service() {
         }
         if (changed) {
             commandExecutor.submit {
-                rtspStreamer?.let {
-                    it.setEncoder(encFps(p), encBitrate(p), encIFrame(p))
-                    it.fpsCap = p.streamFpsCap
-                    if (it.isStreaming) restartStream(it, "camera encoder")
-                }
-                val line = cameraEncoderStatus(p, "$note (stream restarted once)")
+                val how = applyEncoderNow(p, restart)
+                val line = cameraEncoderStatus(p, "$note ($how)")
                 Log.i(TAG, line)
                 publishRaw(cameraEncoderStatusTopic(p.deviceId), line, 0, retained = false)
             }
@@ -4312,7 +4339,6 @@ class BridgeService : Service() {
                 if (isAloha) r.autoRotation = displayAutoRotation(p)
                 r.cameraId = p.streamCameraId
                 r.sizeOverride = parseStreamSize(p.streamSize)
-                r.fpsCap = p.streamFpsCap
                 r.authUser = p.rtspUser; r.authPassword = p.rtspPassword
                 com.aeonos.portalha.rtspserver.FleetServerClient.batchFlush = p.rtspBatchFlush
                 applyRtspClientPrefs(p)   // review b3-08 / b3-11
