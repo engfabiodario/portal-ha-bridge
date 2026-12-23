@@ -198,6 +198,10 @@ class FleetServerClient(
     private var protocol = Protocol.TCP
     private var myVideoPorts: IntArray? = null
     private var myAudioPorts: IntArray? = null
+    /** fleet 2026-12-23: false = this client did a SETUP for the picture only; the library sent it the sound all the same
+     *  (16 packets/s of silence per Portal, Ava holds the microphone). */
+    @Volatile private var wantsAudio = false
+    @Volatile private var setups = 0
     private var videoPacket: BasePacket? = null
     private var audioPacket: BasePacket? = null
     private var udpRtp: BaseRtpSocket? = null
@@ -319,6 +323,9 @@ class FleetServerClient(
             // client's SETUP result in one step.
             val r = scm.createResponse(cmd.method, cmd.text, cmd.cSeq, clientAddress)
             if (cmd.method == Method.SETUP) {
+                setups++
+                val track = Regex("streamid=(\\d+)", RegexOption.IGNORE_CASE).find(cmd.text)?.groupValues?.get(1)?.toIntOrNull()
+                if (track == null || track == RtpConstants.trackAudio) wantsAudio = true   // unknown track = as before
                 protocol = scm.protocol
                 if (protocol == Protocol.UDP) {
                     myVideoPorts = scm.videoPorts.toIntArray().takeIf { it.size >= 2 }
@@ -445,7 +452,7 @@ class FleetServerClient(
     }
 
     fun sendAudioFrame(aacBuffer: ByteBuffer, info: MediaCodec.BufferInfo, absUs: Long) {
-        if (!canSend || closed) return
+        if (!canSend || closed || (setups > 0 && !wantsAudio)) return
         val ap = audioPacket ?: return
         val ts = rtpTs(absUs, scm.sampleRate.toLong())
         ap.createAndSendPacket(aacBuffer, info) { f ->

@@ -32,6 +32,7 @@ class FrameGate : SurfaceManager() {
     @Volatile var keyEveryNs = 0L
     @Volatile var requestKey: (() -> Unit)? = null
     private var keyNs = 0L
+    private var sinceKey = 0
 
     override fun isReady(): Boolean = super.isReady() && take(System.nanoTime())
 
@@ -44,7 +45,12 @@ class FrameGate : SurfaceManager() {
             if (due != 0L && now < due - EARLY_NS) { dropped++; return false }
             nextNs = if (due == 0L || now - due > step) now + step else due + step
             val k = keyEveryNs
-            if (k > 0L && now - keyNs >= k - step / 2) { keyNs = now; requestKey?.let { runCatching { it() } } }
+            if (k > 0L && now - keyNs >= k - step / 2) { keyNs = now; sinceKey = 0; requestKey?.let { runCatching { it() } } }
+        } else if (keyEveryNs > 0L) {
+            // Every picture is sent: the encoder makes its own key frame every FULL x iframe_s pictures. A camera slower than
+            // 30/s (Echo Show, a dim room: 10/s) would then get one every 6 s - ask for it by time.
+            if (++sinceKey >= FULL * keyEveryNs / 1_000_000_000L) { sinceKey = 0; keyNs = now }
+            else if (now - keyNs >= keyEveryNs * 14 / 10) { sinceKey = 0; keyNs = now; requestKey?.let { runCatching { it() } } }
         }
         passed++
         return true
