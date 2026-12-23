@@ -3847,7 +3847,7 @@ class BridgeService : Service() {
         val json = "{\"control\":[\"restart_stream\",\"restart_service\",\"restart_process\",\"reload\",\"sendspin_buffer_kb\",\"wifi_perf_lock\",\"toggle\",\"toggles\",\"status\"," +
             "\"rtsp_status\",\"rtsp_max_age_ms\",\"music_status\",\"settings_unlock\",\"sendspin_codec\"]," +
             "\"selfheal\":[\"ON\",\"OFF\",\"status\",\"tick\",\"test\",\"helper\",\"strict\"]," +
-            "\"features\":[\"camera_revive\",\"mqtt_publisher\",\"exit_dump\",\"webview_retry\",\"net_diet\",\"camera_encoder\",\"rtsp_auth\",\"photo_hold\"]," +
+            "\"features\":[\"camera_revive\",\"mqtt_publisher\",\"exit_dump\",\"webview_retry\",\"net_diet\",\"camera_encoder\",\"camera_live_rate\",\"rtsp_auth\",\"photo_hold\"]," +
             "\"version\":\"${BuildConfig.VERSION_NAME}\",\"since\":\"2026-11-09\"}"
         publishRaw(capabilitiesTopic(p.deviceId), json, 1, retained = true)
     }
