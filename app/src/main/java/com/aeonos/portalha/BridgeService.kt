@@ -1039,8 +1039,9 @@ class BridgeService : Service() {
     //   JSON, any subset: {"fps":10,"bitrate":1200000,"iframe_s":2,"mode":"cbr"|"vbr"}  -> persisted, ONE stream restart
     //   "status" -> reply only;  "reset" -> the defaults (10 fps, 1.2 Mbit/s, 2 s, vbr requested, both toggles off)
     //   fleet (2026-12-23): fps is a REAL limit now (FrameGate) and fps / bitrate change live, without a stream restart
-    //   (Echo Shows and iframe_s: one restart). "boost_s": 1..600 with fps / bitrate = only for that long (never below the
-    //   stored values, not stored, refused where it would need a restart); 0 ends it.
+    //   (iframe_s: one restart). "boost_s": 1..600 with fps / bitrate = only for that long (never below the stored values,
+    //   not stored); 0 ends it. The laptop's live-rate service renews it while somebody watches in Home Assistant / Frigate.
+    //   A second machine that plays the stream straight from the Portal (video call) gets 30 pictures/s by itself.
     //   Opt-in toggle, default false = old behaviour:
     //     "batch_flush": true|false  RTSP TCP: flush when the queue drains instead of per packet - live, no restart
     // Reply (not retained) on portal/<id>/config/camera_encoder/status. Ranges: fps 5..30, bitrate 100000..6000000,
@@ -1105,9 +1106,19 @@ class BridgeService : Service() {
     private var boostFps = 0
     private var boostBitrate = 0
     private val boostOn get() = boostUntilMs > android.os.SystemClock.elapsedRealtime()
+    @Volatile private var viewerBoost = false
+    private val viewerOff = Runnable { viewerBoost = false; commandExecutor.submit { prefs?.let { applyEncoderNow(it) } } }
+    /** Main thread: a client started or stopped playing. */
+    private fun onRtspViewers() {
+        val more = (rtspStreamer?.playingHosts() ?: 0) > 1
+        if (more) {
+            wakeHandler.removeCallbacks(viewerOff)
+            if (!viewerBoost) { viewerBoost = true; commandExecutor.submit { prefs?.let { applyEncoderNow(it) } } }
+        } else if (viewerBoost) { wakeHandler.removeCallbacks(viewerOff); wakeHandler.postDelayed(viewerOff, 5_000L) }
+    }
     private val boostEnd = Runnable { commandExecutor.submit { prefs?.let { applyEncoderNow(it) } } }
-    private fun encFps(p: Prefs) = p.streamFps.coerceIn(5, 30).let { if (boostOn) maxOf(it, boostFps) else it }
-    private fun encBitrate(p: Prefs) = p.streamBitrate.coerceIn(100_000, 6_000_000).let { if (boostOn) maxOf(it, boostBitrate) else it }
+    private fun encFps(p: Prefs) = p.streamFps.coerceIn(5, 30).let { if (boostOn) maxOf(it, boostFps) else it }.let { if (viewerBoost) maxOf(it, 30) else it }
+    private fun encBitrate(p: Prefs) = p.streamBitrate.coerceIn(100_000, 6_000_000).let { if (boostOn) maxOf(it, boostBitrate) else it }.let { if (viewerBoost) maxOf(it, 1_800_000) else it }
 
     /** Command executor only. Live when the device can, else one stream restart. Returns how. */
     private fun applyEncoderNow(p: Prefs, restart: Boolean = false): String {
@@ -1122,7 +1133,7 @@ class BridgeService : Service() {
 
     private fun cameraEncoderStatus(p: Prefs, note: String = ""): String =
         "cameraencoder: fps=${encFps(p)} bitrate=${encBitrate(p)} iframe_s=${encIFrame(p)} mode=${p.streamBitrateMode} " +
-            "batch_flush=${p.rtspBatchFlush} live=${RtspStreamer.LIVE_RATE} " +
+            "batch_flush=${p.rtspBatchFlush} live=${rtspStreamer?.canChangeLive} viewers=${rtspStreamer?.playingHosts() ?: 0} " +
             (if (boostOn) "boost=${(boostUntilMs - android.os.SystemClock.elapsedRealtime()) / 1000}s " else "") +
             "effective_mode=${RtspStreamer.EFFECTIVE_MODE} running=${rtspStreamer?.let { if (it.isStreaming) it.encoderLine() else "stopped" } ?: "none"}" +
             if (note.isNotEmpty()) " | $note" else ""
@@ -1148,7 +1159,7 @@ class BridgeService : Service() {
                 else if (o.has("boost_s")) {
                     val sec = o.optInt("boost_s", -1); val f = o.optInt("fps", 0); val b = o.optInt("bitrate", 0)
                     if (sec !in 0..600 || f !in 0..30 || b !in 0..6_000_000) note = "refused: boost_s 0..600, fps 0..30, bitrate 0..6000000"
-                    else if (!RtspStreamer.LIVE_RATE) note = "refused: this device can only change it with a stream restart"
+                    else if (rtspStreamer?.canChangeLive != true) note = "refused: no picture-rate limit in place (camera off?)"
                     else {
                         boostFps = f; boostBitrate = b
                         boostUntilMs = if (sec == 0) 0L else android.os.SystemClock.elapsedRealtime() + sec * 1000L
@@ -4334,6 +4345,7 @@ class BridgeService : Service() {
                 val r = rtspStreamer ?: RtspStreamer(this).also {
                     rtspStreamer = it
                     it.onStreamDead = { reason -> onRtspStreamDead(reason) }
+                    it.onViewers = { onRtspViewers() }
                 }
                 r.rotationOffset = p.streamRotation
                 if (isAloha) r.autoRotation = displayAutoRotation(p)

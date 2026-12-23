@@ -166,6 +166,9 @@ class FleetRtspServer(
 
     fun getNumClients(): Int = synchronized(clients) { clients.size }
 
+    /** fleet (2026-12-23): how many different machines are PLAYing the stream right now (Frigate = 1; a video call or a direct viewer = one more). */
+    fun playingHosts(): Int = synchronized(clients) { clients.filter { it.canSend && !it.closed }.map { it.clientAddress }.distinct().size }
+
     fun stopServer() {
         running = false
         synchronized(clients) {

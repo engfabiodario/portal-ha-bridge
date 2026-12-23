@@ -15,8 +15,15 @@ import com.aeonos.portalha.rtspserver.IpType
 class RtspStreamer(private val context: Context, private val port: Int = 8554) : ConnectChecker {
 
     companion object {
-        /** Encoder rate / bitrate can change without a restart (not on MediaTek = Echo Show, see setEncoderLive). */
-        val LIVE_RATE = !android.os.Build.HARDWARE.startsWith("mt", true) && !android.os.Build.DEVICE.equals("crown", true)
+        private val MTK = android.os.Build.HARDWARE.startsWith("mt", true) || android.os.Build.DEVICE.equals("crown", true)
+
+        /**
+         * The Echo Show's MediaTek encoder divides the bitrate by the rate it was CONFIGURED with and gives every picture
+         * that share, however many come (measured 2026-12-23: 600 kbit/s at 5/s configured, 21 pictures/s sent = 3 Mbit/s).
+         * It is configured for 30/s, so asking for bitrate x 30 / fps gives the wanted total.
+         */
+        private fun encoderBitrate(fps: Int, bitrate: Int): Int =
+            if (MTK && fps in 1 until FrameGate.FULL) (bitrate.toLong() * FrameGate.FULL / fps).coerceAtMost(12_000_000L).toInt() else bitrate
         private const val TAG = "PortalHA"
         /** RootEncoder 2.4.6 always configures CBR when the codec supports it (see [start]). */
         const val EFFECTIVE_MODE = "cbr"
@@ -159,12 +166,10 @@ class RtspStreamer(private val context: Context, private val port: Int = 8554) :
             startedElapsed = android.os.SystemClock.elapsedRealtime()
             encoderFps = -1
             // fleet (2026-12-23): the picture-rate limit (see FrameGate); before the encoder surface is attached.
-            // LIVE_RATE devices: the encoder is configured for 30/s and slowed down by the gate (key frames by time);
-            // the Echo Show's MediaTek encoder needs the real rate (it shares the bitrate out per picture).
+            // The encoder is configured for 30/s and slowed down by the gate (key frames by time).
             val g = FrameGate.install(s.getGlInterface())
-            val encRate = if (g != null && LIVE_RATE) FrameGate.FULL else fps
-            g?.fps = fps
-            if (g != null && LIVE_RATE) { g.requestKey = { s.requestKeyframe() }; g.keyEveryNs = iFrameS * 1_000_000_000L }
+            val encRate = if (g != null) FrameGate.FULL else fps
+            if (g != null) { g.fps = fps; g.requestKey = { s.requestKeyframe() }; g.keyEveryNs = iFrameS * 1_000_000_000L }
             gate = g
             video.cameraFps = fps
             s.setFpsListener { f -> encoderFps = f; lastFrameElapsed = android.os.SystemClock.elapsedRealtime() }
@@ -209,7 +214,7 @@ class RtspStreamer(private val context: Context, private val port: Int = 8554) :
                 // Level 3.1 tops out at 1280x720; bigger frames need 4.0.
                 val level = if (w * h > 921_600) MediaCodecInfo.CodecProfileLevel.AVCLevel4
                             else MediaCodecInfo.CodecProfileLevel.AVCLevel31
-                val br = if (w * h > 921_600) maxOf(bitrate, 3_000_000) else bitrate
+                val br = if (w * h > 921_600) maxOf(bitrate, 3_000_000) else if (g != null) encoderBitrate(fps, bitrate) else bitrate
                 if (s.prepareVideo(w, h, br, encRate, iFrameS, rot, profile, level)) return true
                 Log.w(TAG, "Constrained-Baseline prepare failed at ${w}x$h; using encoder default profile")
                 return s.prepareVideo(w, h, br, encRate, iFrameS, rot)
@@ -299,17 +304,24 @@ class RtspStreamer(private val context: Context, private val port: Int = 8554) :
 
     private var gate: FrameGate? = null
 
+    /** A picture-rate limit is in place, so rate and bitrate can change live. */
+    val canChangeLive: Boolean get() = gate != null
+
+    /** Machines playing the stream straight from this Portal (see FleetRtspServer.playingHosts); [onViewers] = it may have changed (main thread). */
+    fun playingHosts(): Int = stream?.rtspServer?.playingHosts() ?: 0
+    @Volatile var onViewers: (() -> Unit)? = null
+
     /**
      * fleet (2026-12-23): new picture rate / bitrate on the RUNNING stream, no restart (clients keep their session).
-     * false = not possible here (not streaming, no gate, a camera that starts at its own size, or MediaTek: the Echo
-     * Show's encoder shares the bitrate out per picture at the rate it was STARTED with) - the caller restarts instead.
+     * false = not possible here (not streaming, no gate, a camera that runs at its own size) - the caller restarts instead.
      */
     fun setEncoderLive(fps: Int, bitrate: Int): Boolean {
         val s = stream ?: return false
         val g = gate ?: return false
-        if (!isStreaming || !LIVE_RATE || (cameraId.isNotBlank() && cameraId != "0")) return false
+        if (!isStreaming || (cameraId.isNotBlank() && cameraId != "0")) return false
         return runCatching {
-            s.setVideoBitrateOnFly(bitrate)
+            if (fps == baseFps && bitrate == baseBitrate) return true
+            s.setVideoBitrateOnFly(encoderBitrate(fps, bitrate))
             g.fps = fps
             s.requestKeyframe()   // a viewer that just opened gets its first picture at once
             baseFps = fps; baseBitrate = bitrate
@@ -336,7 +348,11 @@ class RtspStreamer(private val context: Context, private val port: Int = 8554) :
     }
 
     override fun onConnectionStarted(url: String) { Log.i(TAG, "rtsp client connecting: $url") }
-    override fun onConnectionSuccess() { Log.i(TAG, "rtsp client connected") }
+    override fun onConnectionSuccess() {
+        Log.i(TAG, "rtsp client connected")
+        runCatching { stream?.requestKeyframe() }   // a new client waits for a key frame: now, not in up to 2 s
+        onViewers?.invoke()
+    }
     override fun onConnectionFailed(reason: String) {
         Log.w(TAG, "rtsp failed: $reason")
         // Only the two known-fatal signatures kill the stream; per-client
@@ -347,7 +363,7 @@ class RtspStreamer(private val context: Context, private val port: Int = 8554) :
         }
     }
     override fun onNewBitrate(bitrate: Long) { }
-    override fun onDisconnect() { Log.i(TAG, "rtsp client disconnected") }
+    override fun onDisconnect() { Log.i(TAG, "rtsp client disconnected"); onViewers?.invoke() }
     override fun onAuthError() { Log.w(TAG, "rtsp auth error") }
     override fun onAuthSuccess() { Log.i(TAG, "rtsp auth success") }
 }
