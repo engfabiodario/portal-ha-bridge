@@ -70,7 +70,7 @@ class SendspinPlayer(
 ) {
     private val settingsStore: com.sendspin.protocol.ClientSettingsStore by lazy { PrefsSettingsStore(context) }
 
-    private companion object { const val TAG = "PortalHA" }
+    companion object { private const val TAG = "PortalHA"; const val CODEC_DEFAULT = "flac" }
 
     private var scope: CoroutineScope? = null
     private var client: SendSpinClient? = null
@@ -409,11 +409,10 @@ class SendspinPlayer(
             .addLast(KotlinJsonAdapterFactory())
             .build()
 
-        // PCM only: the Portal has no spare headroom for decoding, and on a LAN the bandwidth
-        // is irrelevant. Artwork is requested at a size that suits the now-playing overlay.
-        // fleet (2026-11-22, review b6-09, PILOT): control/set sendspin_codec:flac offers FLAC first (lossless, ~half the
-        // air time), PCM stays listed as the fallback. Default (unset / pcm) = PCM only, as before. Applies at restart_service.
-        val codecPref = context.getSharedPreferences("portal_ha", Context.MODE_PRIVATE).getString("sendspin_codec", "pcm") ?: "pcm"
+        // Artwork is requested at a size that suits the now-playing overlay.
+        // fleet: FLAC first (lossless, ~half the air time), PCM stays listed as the fallback. FLAC is the default since 2026-12-25 (24 Portals
+        // as PCM = 40 s of gaps at a party; every model of the fleet decodes it). control/set sendspin_codec:pcm = PCM only; at restart_service.
+        val codecPref = context.getSharedPreferences("portal_ha", Context.MODE_PRIVATE).getString("sendspin_codec", CODEC_DEFAULT) ?: CODEC_DEFAULT
         val pcmFormats = listOf(
             AudioFormat(codec = "pcm", channels = 2, sampleRate = 44100, bitDepth = 16),
             AudioFormat(codec = "pcm", channels = 2, sampleRate = 48000, bitDepth = 16),

@@ -21,7 +21,7 @@ import org.json.JSONObject
  * pos + (now - at) + its calibration, and seeks only past 0.5 s. A pad play/pause on any member is
  * sent as a "toggle" intent for the whole group. Each member publishes its own state (HA sensor
  * "Watch Together": idle / loading / profile / signin / ready / armed / playing / pausing / paused / ended
- * + error, clock). signin = this Portal is not signed in to YouTube (yt.be/activate) and the session did not allow a guest.
+ * + error, clock). signin = this Portal is not signed in to YouTube (its page shows the code for yt.be/activate). Never as a guest.
  */
 class WatchTogether(private val host: Host) {
 
@@ -45,8 +45,13 @@ class WatchTogether(private val host: Host) {
 
         /** The page-title rule (drop portal_ then plus_/tv_/go_/mini_, spaces, title case): "Coffee Area". */
         fun displayName(slug: String): String =
-            slug.removePrefix("portal_").replace(Regex("^(plus|tv|go|mini)_"), "").split('_')
+            TVS[slug] ?: slug.removePrefix("portal_").replace(Regex("^(plus|tv|go|mini)_"), "").split('_')
                 .joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+
+        /** The two TVs (Fabio 2026-12-25): in the picker like any Portal, but only their own tap picks them, never All. The Rolling TV is no
+         *  Portal: its own app announces it (rolling-tv-launcher in the house repo). The names win over the announced ones. */
+        val TVS = mapOf("portal_tv_great_hall" to "Great Hall TV", "rolling_tv" to "Rolling TV")
+        fun isMember(slug: String) = slug in TVS || Regex("^portal_[a-z0-9_]+$").matches(slug)
         private const val START_LEAD_MS = 3_000L     // play_at this far ahead: every member gets the message and seeks
         private const val PAUSE_LEAD_MS = 600L
 
@@ -59,8 +64,6 @@ class WatchTogether(private val host: Host) {
     @Volatile private var portals: List<String> = emptyList()
     @Volatile private var leader = ""
     @Volatile private var video = ""
-    // The session lets a signed-out Portal play as a guest (HA allow_guest; ads there break the sync).
-    @Volatile private var guest = false
     @Volatile var state = "idle"; private set
     @Volatile private var lastReport = JSONObject()
 
@@ -93,7 +96,7 @@ class WatchTogether(private val host: Host) {
                 if (o.has("pos")) gPos = o.optDouble("pos"); gAt = 0L
                 TvAppActivity.watchPauseAt(o.optLong("at")); setState("pausing")
             }
-            "cue" -> { gPos = o.optDouble("pos"); gAt = 0L; TvAppActivity.watchCue(video, o.optDouble("pos"), guest); setState("loading") }
+            "cue" -> { gPos = o.optDouble("pos"); gAt = 0L; TvAppActivity.watchCue(video, o.optDouble("pos")); setState("loading") }
             "stop" -> end("stop", close = true)
             "leave" -> onLeave(o)
             "play", "pause", "toggle", "seek" -> if (isLeader) lead(cmd, o)
@@ -115,13 +118,12 @@ class WatchTogether(private val host: Host) {
         portals = members
         leader = o.optString("leader").ifEmpty { members.first() }
         video = v
-        guest = o.optBoolean("guest", false)
         gPos = o.optDouble("pos", 0.0).coerceAtLeast(0.0); gAt = 0L
         val ntp = o.optString("ntp")
         if (ntp.isNotBlank()) SyncClock.start(ntp)
         Log.i(TAG, "watch: session $session video $video from ${gPos}s, ${members.size} Portals, leader $leader${if (isLeader) " (me)" else ""}, clock $ntp")
         host.openYouTube()
-        TvAppActivity.watchCue(video, gPos, guest)
+        TvAppActivity.watchCue(video, gPos)
         setState("loading")
     }
 
@@ -167,7 +169,7 @@ class WatchTogether(private val host: Host) {
     /** portal/watch/members/<slug>: a Portal announced (or, empty, withdrew) itself. */
     fun onMember(topic: String, payload: String) {
         val slug = topic.removePrefix(MEMBERS_PREFIX)
-        if (!Regex("^portal_[a-z0-9_]+$").matches(slug)) return
+        if (!isMember(slug)) return
         if (payload.isBlank()) {
             known.remove(slug)
             // fleet (2026-11-22, x9-03): our session's leader withdrew (its Bridge stopped) - nobody drives the group
@@ -175,7 +177,7 @@ class WatchTogether(private val host: Host) {
             if (active && !isLeader && slug == leader) end("the leader $slug left", close = true)
             return
         }
-        known[slug] = runCatching { JSONObject(payload).optString("name") }.getOrNull()?.ifBlank { null } ?: displayName(slug)
+        known[slug] = TVS[slug] ?: runCatching { JSONObject(payload).optString("name") }.getOrNull()?.ifBlank { null } ?: displayName(slug)
     }
 
     /** The Portals for the picker: (slug, name), by name; this Portal is always there. */
@@ -191,12 +193,13 @@ class WatchTogether(private val host: Host) {
         host.publishMember(s, JSONObject().put("slug", s).put("name", displayName(s)).toString())
     }
 
-    /** The wall's picker: ask HA to start a session (automation watch_together_requests -> script.portal_qa_watch). */
+    /** The wall's picker: ask HA to start a session (automation watch_together_requests -> script.portal_qa_watch).
+     *  tvs = the TVs among [portals], each picked by hand. Always sent, also empty: without it HA takes a full list for an old Bridge's All. */
     fun startRequest(video: String, portals: List<String>) {
         val order = (listOf(host.slug).filter { it in portals }) + portals.filter { it != host.slug }
         Log.i(TAG, "watch: start request for $video on ${order.joinToString(",")}")
         host.publishFleet(JSONObject().put("cmd", "start").put("video", video).put("portals", JSONArray(order))
-            .put("from", host.slug).toString())
+            .put("tvs", JSONArray(order.filter { it in TVS })).put("from", host.slug).toString())
     }
 
     /** A member's own pad play/pause: ask the leader to do it for the group. */

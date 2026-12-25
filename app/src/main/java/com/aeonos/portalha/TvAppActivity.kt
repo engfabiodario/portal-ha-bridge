@@ -194,8 +194,8 @@ class TvAppActivity : Activity() {
         private const val WATCH_JS = """
 (function(){
  if (window.__phaW) return;
- var W = window.__phaW = {guest:false, off:0, mode:'idle', video:'', pos:0, at:0, calib:0, lead:800, seekLead:0.3,
-   lastKey:0, lastRep:0, pauseAt:0, settleAt:0, fix:'', seeks:0};
+ var W = window.__phaW = {off:0, mode:'idle', video:'', pos:0, at:0, calib:0, lead:800, seekLead:0.3,
+   lastKey:0, lastRep:0, pauseAt:0, settleAt:0, fix:'', seeks:0, out:0};
  try { var L = JSON.parse(localStorage.getItem('__phaWlearn2')||'{}'); if (L.lead) { W.lead=L.lead; W.leadN=1; } if (L.seekLead!=null) W.seekLead=L.seekLead; } catch(e){}
  function save(){ try{ localStorage.setItem('__phaWlearn2', JSON.stringify({lead:W.lead, seekLead:W.seekLead})); }catch(e){} }
  function now(){ return Date.now() + W.off; }
@@ -205,10 +205,13 @@ class TvAppActivity : Activity() {
  function byText(t){ var all=document.querySelectorAll('yt-formatted-string,span,div'); for (var i=0;i<all.length;i++){ var e=all[i];
    if (e.children.length===0 && e.textContent.trim()===t && vis(e)) return e; } return null; }
  function tap(e){ var r=e.getBoundingClientRect(); PortalWatch.tap(r.left+r.width/2, r.top+r.height/2, window.innerWidth); }
- var NOT_ACCOUNTS = {'Add account':1, 'Add a kid account':1};
+ var NOT_ACCOUNTS = {'Add account':1, 'Add a kid account':1, 'Add a kids profile':1, 'Watch as guest':1, 'Guest':1, 'Sign in':1};   /* 'Watch as guest' is a tile like an account */
  /* Account / sign-in screens before a video can play. null = none showing; else a state to report. Signed in:
-    tap the focused account (else the first) - never 'Add account'. Signed out: 'signin' unless the session allows
-    guest playback (W.guest; ads break the sync), then Get started -> Watch as guest. */
+    tap the focused account (else the first) - never 'Add account'. Signed out: 'signin', and the page is led to YouTube's screen
+    with the code (yt.be/activate). NEVER as a guest: ads break the sync (Fabio 2026-12-25). Same as the Rolling TV app's watch.js. */
+ function code(){ return /\b[A-Z0-9]{3,4}-[A-Z0-9]{3,4}(-[A-Z0-9]{3,4})?\b/.test((document.body&&document.body.innerText)||''); }
+ /* 3 s first: the accounts of a signed-in Portal may still be loading beside 'Add account' */
+ function signin(e){ if (!W.out) W.out=Date.now(); if (e && !code() && Date.now()-W.out>3000 && Date.now()-W.lastKey>4000) { W.lastKey=Date.now(); tap(e); } return 'signin'; }
  function gate(){
   var sel=document.querySelector('ytlr-account-selector');
   if (vis(sel)) {
@@ -218,15 +221,11 @@ class TvAppActivity : Activity() {
      /* the remote's OK on the focused real account (a tap on a tile only focuses it); none focused: tap the first */
      if (Date.now()-W.lastKey>3000) { W.lastKey=Date.now(); if (foc) PortalWatch.key('ok'); else tap(names[0].closest('ytlr-tile-renderer')||names[0]); }
      return 'profile'; }
-   if (!W.guest) return 'signin';
-   var g=byText('Watch as guest'); if (g && Date.now()-W.lastKey>3000) { W.lastKey=Date.now(); tap(g); } return 'profile';
+   var ad=byText('Add account'); return signin(ad && (ad.closest('ytlr-tile-renderer')||ad));
   }
   var gs=byText('Get started'), act=document.body && document.body.innerText.indexOf('yt.be/activate')>=0;
   if (!gs && !act) return null;
-  if (!W.guest) return 'signin';
-  var w=byText('Watch as guest');
-  if (Date.now()-W.lastKey>3000) { W.lastKey=Date.now(); if (w) tap(w); else if (gs) tap(gs); else PortalWatch.key('back'); }
-  return 'profile';
+  return signin(gs);
  }
  function curId(){ var m=(location.hash||'').match(/[?&]v=([A-Za-z0-9_-]+)/); return m?m[1]:''; }
  function rep(state, extra){ try{ var v=V(); var o={state:state, t: v?Math.round(v.currentTime*1000)/1000:-1, rate: v?v.playbackRate:1, lead:W.lead, seekLead:W.seekLead, seeks:W.seeks};
@@ -240,7 +239,7 @@ class TvAppActivity : Activity() {
  function step(){
   var v=V(), p=P(), n=now();
   if (W.mode==='idle') return null;
-  var g=gate(); if (g) { rep(g); return g==='signin' ? 2000 : 500; }
+  var g=gate(); if (g!=='signin') W.out=0; if (g) { rep(g); return g==='signin' ? 2000 : 500; }
   if (W.mode==='cue' || W.mode==='ready') {
     if (curId()!==W.video) { location.hash='#/watch?v='+W.video; rep('loading'); return 800; }
     if (!v || !p || v.readyState<1) { rep('loading'); return 400; }
@@ -314,7 +313,7 @@ class TvAppActivity : Activity() {
             a.runOnUiThread { a.runWatch(js) }
         }
 
-        fun watchCue(video: String, pos: Double, guest: Boolean = false) = watchJs("W.guest=$guest;W.cue('$video',$pos)")
+        fun watchCue(video: String, pos: Double) = watchJs("W.cue('$video',$pos)")
         fun watchPlayAt(at: Long, pos: Double, calibMs: Int) = watchJs("W.playAt($at,$pos,$calibMs)")
         fun watchPauseAt(at: Long) = watchJs("W.pauseAtT($at)")
         fun watchStop() { if (instance != null) watchJs("W.stop()") else synchronized(pendingWatch) { pendingWatch.clear() } }

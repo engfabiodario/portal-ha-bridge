@@ -14,8 +14,8 @@ import android.widget.TextView
 /**
  * "Watch together" picker over the YouTube screen (long-press a video tile, or the pad's Together button):
  * Portal chips (every Bridge that announced itself on portal/watch/members/<slug>) + an All chip to their
- * right, Start / Cancel. Same chip rules as the TVs card: All selects every Portal; deselecting one clears
- * All; selecting each one by hand lights All. This Portal is picked by default. Start hands the video and the
+ * right, Start / Cancel. Same chip rules as the TVs card ([WatchPick]): All selects every Portal but not the two TVs (Great Hall TV,
+ * Rolling TV: only their own tap); deselecting a Portal clears All; selecting each one by hand lights All. This Portal is picked by default. Start hands the video and the
  * picked slugs to [onStart] (BridgeService publishes the 'start' request HA turns into script.portal_qa_watch).
  */
 class WatchPicker(
@@ -30,9 +30,7 @@ class WatchPicker(
     /** 'close' mode (the YouTube Close during a session): the session's Portals, all picked, "Close selected". */
     private val closeMode: Boolean = false,
 ) {
-    private val picked = LinkedHashSet<String>().apply {
-        if (closeMode) members.forEach { add(it.first) } else if (members.any { it.first == self }) add(self)
-    }
+    private val pick = WatchPick(members.map { it.first }, self, closeMode)
     private lateinit var overlay: FrameLayout
     private val chips = ArrayList<Pair<String, TextView>>()   // slug ("*" = All) -> chip
 
@@ -82,7 +80,7 @@ class WatchPicker(
             val c = TextView(ctx).apply {
                 text = name; setTextColor(Color.WHITE); textSize = 17f; gravity = Gravity.CENTER
                 minWidth = dp(150); setPadding(dp(16), dp(12), dp(16), dp(12))
-                setOnClickListener { toggle(slug) }
+                setOnClickListener { pick.toggle(slug); paint() }
             }
             val lp = GridLayout.LayoutParams().apply { setMargins(dp(5), dp(5), dp(5), dp(5)) }
             grid.addView(c, lp)
@@ -97,8 +95,8 @@ class WatchPicker(
         row.addView(button("Cancel", false) { close() })
         row.addView(View(ctx), LinearLayout.LayoutParams(dp(12), 1))
         row.addView(button(if (closeMode) "Close selected" else "Start together", true) {
-            if (picked.isEmpty()) return@button
-            val order = members.map { it.first }.filter { it in picked }
+            val order = pick.picked()
+            if (order.isEmpty()) return@button
             close(); onStart(order)
         })
         panel.addView(row)
@@ -107,22 +105,28 @@ class WatchPicker(
         paint()
     }
 
-    private fun toggle(slug: String) {
-        if (slug == "*") {
-            if (picked.size == members.size) picked.clear() else members.forEach { picked.add(it.first) }
-        } else if (!picked.remove(slug)) picked.add(slug)
-        paint()
-    }
-
-    private fun paint() {
-        val all = members.isNotEmpty() && picked.size == members.size
-        chips.forEach { (slug, c) -> c.background = chipBg(if (slug == "*") all else slug in picked) }
-    }
+    private fun paint() = chips.forEach { (slug, c) -> c.background = chipBg(pick.isOn(slug)) }
 
     val isShowing: Boolean get() = ::overlay.isInitialized && overlay.parent != null
 
     fun close() {
         if (::overlay.isInitialized) root.removeView(overlay)
         onClose()
+    }
+}
+
+/**
+ * What is picked ("*" = the All chip). Start: this Portal is picked, All = every Portal; the two TVs ([WatchTogether.TVS]) are off, All never
+ * picks, clears or counts them - only their own tap does. Close: the running session, everyone picked, All = everyone.
+ */
+class WatchPick(private val members: List<String>, self: String, close: Boolean) {
+    private val group = if (close) members else members.filter { it !in WatchTogether.TVS }
+    private val on = LinkedHashSet<String>().apply { if (close) addAll(members) else if (self in members) add(self) }
+
+    fun picked(): List<String> = members.filter { it in on }
+    fun isOn(slug: String): Boolean = if (slug == "*") group.isNotEmpty() && on.containsAll(group) else slug in on
+    fun toggle(slug: String) {
+        if (slug == "*") { if (isOn("*")) on.removeAll(group.toSet()) else on.addAll(group) }
+        else if (!on.remove(slug)) on.add(slug)
     }
 }

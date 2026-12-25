@@ -3960,11 +3960,11 @@ class BridgeService : Service() {
                 say("rtsp_max_age_ms=${sp.getInt("rtsp_max_age_ms", RTSP_MAX_AGE_DEFAULT)} (0 = off; 500..10000; default $RTSP_MAX_AGE_DEFAULT; live for every client)")
             }
             cmd.startsWith("sendspin_codec") -> {
-                // fleet (2026-11-22, review b6-09 PILOT): flac | pcm (default); applies at the next restart_service.
+                // fleet (2026-11-22, review b6-09): flac (default since 2026-12-25) | pcm; applies at the next restart_service.
                 val v = cmd.substringAfter(':', "").trim()
                 val sp = getSharedPreferences("portal_ha", MODE_PRIVATE)
                 if (v == "flac" || v == "pcm") sp.edit().putString("sendspin_codec", v).apply()
-                say("sendspin_codec=${sp.getString("sendspin_codec", "pcm")} (applies at the next restart_service)")
+                say("sendspin_codec=${sp.getString("sendspin_codec", SendspinPlayer.CODEC_DEFAULT)} (applies at the next restart_service)")
             }
             cmd.startsWith("sendspin_delay_ms") -> {
                 // fleet (2026-12-24): the big TV behind the Portal TV adds its own delay; live, kept (-500..1500, + = earlier)
