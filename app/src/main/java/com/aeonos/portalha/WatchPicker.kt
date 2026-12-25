@@ -9,6 +9,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.GridLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 
 /**
@@ -86,7 +87,10 @@ class WatchPicker(
             grid.addView(c, lp)
             chips.add(Pair(slug, c))
         }
-        panel.addView(grid)
+        // The rooms scroll, the buttons never leave the screen (Echo Show = 600 dp high, 26 members and growing): wrap + weight = as high as the
+        // list needs, and the only part that gives way when the panel would be higher than the screen.
+        val list = ScrollView(ctx).apply { isScrollbarFadingEnabled = false; isVerticalFadingEdgeEnabled = true; setFadingEdgeLength(dp(18)); addView(grid) }
+        panel.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         if (members.isEmpty()) panel.addView(TextView(ctx).apply {
             text = "No Portal has announced itself yet (wait a moment after the Bridge starts)."
             setTextColor(Color.argb(170, 255, 255, 255)); textSize = 14f
@@ -100,7 +104,7 @@ class WatchPicker(
             close(); onStart(order)
         })
         panel.addView(row)
-        overlay.addView(panel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        overlay.addView(panel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply { setMargins(0, dp(8), 0, dp(8)) })
         root.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         paint()
     }
