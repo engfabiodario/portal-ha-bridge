@@ -49,6 +49,8 @@ class SendspinAudioPlayer(
 ) : AudioPlayer {
 
     companion object {
+        /** fleet (2026-12-24): what comes after this device and isn't in its own figures (a TV on HDMI): play this much EARLIER. */
+        @Volatile var extraDelayUs = 0L
         private const val TAG = "PortalHA"
         private const val HARD_US = 25_000L            // beyond this: trim / pad at once
         private const val SOFT_US = 1_500L             // dead band of the gentle correction
@@ -375,7 +377,7 @@ class SendspinAudioPlayer(
 
     /** Local time (µs) the chunk's first sample must be heard. */
     private fun scheduledUs(c: AudioChunk, nowUs: Long): Long =
-        clock.toLocalMicros(c.serverTimestampMicros, nowUs) - buffer.staticDelayMicros
+        clock.toLocalMicros(c.serverTimestampMicros, nowUs) - buffer.staticDelayMicros - extraDelayUs
 
     // ── feeder ────────────────────────────────────────────────────────────────
 

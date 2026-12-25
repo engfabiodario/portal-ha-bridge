@@ -1992,6 +1992,7 @@ class BridgeService : Service() {
         if (sendspinPlayer != null) return
         Log.i(TAG, "sendspin: starting synced player as '${prefs?.deviceName}'")
         ensureNowPlayingOverlay()
+        SendspinAudioPlayer.extraDelayUs = getSharedPreferences("portal_ha", MODE_PRIVATE).getInt("sendspin_delay_ms", 0) * 1000L
         sendspinPlayer = SendspinPlayer(this, deviceName = { prefs?.deviceName ?: "Portal" },
                 serverUrl = { prefs?.sendspinServerUrl ?: "" },
                 clientId = { prefs?.deviceId?.let { "portal-ha-bridge-$it" } ?: "" },
@@ -3845,7 +3846,7 @@ class BridgeService : Service() {
 
     private fun publishCapabilities(p: Prefs) {
         val json = "{\"control\":[\"restart_stream\",\"restart_service\",\"restart_process\",\"reload\",\"sendspin_buffer_kb\",\"wifi_perf_lock\",\"toggle\",\"toggles\",\"status\"," +
-            "\"rtsp_status\",\"rtsp_max_age_ms\",\"music_status\",\"settings_unlock\",\"sendspin_codec\"]," +
+            "\"rtsp_status\",\"rtsp_max_age_ms\",\"music_status\",\"settings_unlock\",\"sendspin_codec\",\"sendspin_delay_ms\"]," +
             "\"selfheal\":[\"ON\",\"OFF\",\"status\",\"tick\",\"test\",\"helper\",\"strict\"]," +
             "\"features\":[\"camera_revive\",\"mqtt_publisher\",\"exit_dump\",\"webview_retry\",\"net_diet\",\"camera_encoder\",\"camera_live_rate\",\"rtsp_auth\",\"photo_hold\"]," +
             "\"version\":\"${BuildConfig.VERSION_NAME}\",\"since\":\"2026-11-09\"}"
@@ -3964,6 +3965,13 @@ class BridgeService : Service() {
                 val sp = getSharedPreferences("portal_ha", MODE_PRIVATE)
                 if (v == "flac" || v == "pcm") sp.edit().putString("sendspin_codec", v).apply()
                 say("sendspin_codec=${sp.getString("sendspin_codec", "pcm")} (applies at the next restart_service)")
+            }
+            cmd.startsWith("sendspin_delay_ms") -> {
+                // fleet (2026-12-24): the big TV behind the Portal TV adds its own delay; live, kept (-500..1500, + = earlier)
+                val v = cmd.substringAfter(':', "").trim().toIntOrNull()
+                val sp = getSharedPreferences("portal_ha", MODE_PRIVATE)
+                if (v != null && v in -500..1500) { sp.edit().putInt("sendspin_delay_ms", v).apply(); SendspinAudioPlayer.extraDelayUs = v * 1000L }
+                say("sendspin_delay_ms=${sp.getInt("sendspin_delay_ms", 0)} (+ = plays earlier; live)")
             }
             cmd == "music_status" -> say(sendspinPlayer?.let { it.statusLine() + " | " + it.linkAttributesJson() } ?: "music off (synced speaker off)")
             cmd.startsWith("settings_unlock") -> {
