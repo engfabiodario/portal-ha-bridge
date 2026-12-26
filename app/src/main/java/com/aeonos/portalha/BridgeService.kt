@@ -3846,7 +3846,7 @@ class BridgeService : Service() {
 
     private fun publishCapabilities(p: Prefs) {
         val json = "{\"control\":[\"restart_stream\",\"restart_service\",\"restart_process\",\"reload\",\"sendspin_buffer_kb\",\"wifi_perf_lock\",\"toggle\",\"toggles\",\"status\"," +
-            "\"rtsp_status\",\"rtsp_max_age_ms\",\"music_status\",\"settings_unlock\",\"sendspin_codec\",\"sendspin_delay_ms\"]," +
+            "\"rtsp_status\",\"rtsp_max_age_ms\",\"music_status\",\"settings_unlock\",\"sendspin_codec\",\"sendspin_delay_ms\",\"flac_test\"]," +
             "\"selfheal\":[\"ON\",\"OFF\",\"status\",\"tick\",\"test\",\"helper\",\"strict\"]," +
             "\"features\":[\"camera_revive\",\"mqtt_publisher\",\"exit_dump\",\"webview_retry\",\"net_diet\",\"camera_encoder\",\"camera_live_rate\",\"rtsp_auth\",\"photo_hold\"]," +
             "\"version\":\"${BuildConfig.VERSION_NAME}\",\"since\":\"2026-11-09\"}"
@@ -3973,6 +3973,8 @@ class BridgeService : Service() {
                 if (v != null && v in -500..1500) { sp.edit().putInt("sendspin_delay_ms", v).apply(); SendspinAudioPlayer.extraDelayUs = v * 1000L }
                 say("sendspin_delay_ms=${sp.getInt("sendspin_delay_ms", 0)} (+ = plays earlier; live)")
             }
+            // fleet (2026-12-25): silent; which content each FLAC decoder hands out under which time (file from the laptop)
+            cmd.startsWith("flac_test") -> FlacTest.run(getExternalFilesDir(null), cmd.substringAfter(':', "live").trim()) { l -> say(l) }
             cmd == "music_status" -> say(sendspinPlayer?.let { it.statusLine() + " | " + it.linkAttributesJson() } ?: "music off (synced speaker off)")
             cmd.startsWith("settings_unlock") -> {
                 val v = cmd.substringAfter(':', "").trim().toIntOrNull() ?: SettingsLock.UNLOCK_MIN_DEFAULT

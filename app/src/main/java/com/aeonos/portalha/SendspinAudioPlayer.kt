@@ -211,19 +211,14 @@ class SendspinAudioPlayer(
         }
     }
 
-    // ── FLAC (review b6-09 pilot) ─────────────────────────────────────────────
-    private var decoder: android.media.MediaCodec? = null
+    // ── FLAC (review b6-09; decoder choice and stamps: FlacBlocks) ────────────
+    private var decoder: FlacBlocks? = null
     private val decoded = ArrayDeque<AudioChunk>()
-    private val decInfo = android.media.MediaCodec.BufferInfo()
     private var decErrors = 0
 
     private fun openFlacDecoder(f: StreamFormat): Boolean = runCatching {
         val hdr = f.codecHeader?.let { android.util.Base64.decode(it, android.util.Base64.DEFAULT) }
-        val mf = android.media.MediaFormat.createAudioFormat("audio/flac", f.sampleRate, if (f.channels >= 2) 2 else 1)
-        if (hdr != null && hdr.isNotEmpty()) mf.setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(hdr))
-        val d = android.media.MediaCodec.createDecoderByType("audio/flac")
-        d.configure(mf, null, null, 0)
-        d.start()
+        val d = FlacBlocks(f.sampleRate, if (f.channels >= 2) 2 else 1, hdr)
         decoder = d
         Log.i(TAG, "sendspin: FLAC decoder ${d.name} (header ${hdr?.size ?: 0} B)")
         true
@@ -234,12 +229,12 @@ class SendspinAudioPlayer(
 
     private fun flushDecoder() {
         decoded.clear()
-        runCatching { decoder?.flush() }
+        decoder?.flush()
     }
 
     private fun releaseDecoder() {
         decoded.clear()
-        decoder?.let { d -> runCatching { d.stop() }; runCatching { d.release() } }
+        decoder?.release()
         decoder = null
     }
 
@@ -247,28 +242,7 @@ class SendspinAudioPlayer(
     private fun decode(c: AudioChunk) {
         val d = decoder ?: return
         try {
-            val inIdx = d.dequeueInputBuffer(20_000L)
-            if (inIdx >= 0) {
-                val ib = d.getInputBuffer(inIdx)!!
-                ib.clear(); ib.put(c.data)
-                d.queueInputBuffer(inIdx, 0, c.data.size, c.serverTimestampMicros, 0)
-            } else { dropped++; return }
-            var wait = 20_000L
-            while (true) {
-                val o = d.dequeueOutputBuffer(decInfo, wait)
-                wait = 0L
-                if (o >= 0) {
-                    if (decInfo.size > 0) {
-                        val ob = d.getOutputBuffer(o)!!
-                        ob.position(decInfo.offset); ob.limit(decInfo.offset + decInfo.size)
-                        val pcm = ByteArray(decInfo.size); ob.get(pcm)
-                        decoded.addLast(AudioChunk(decInfo.presentationTimeUs, pcm))
-                    }
-                    d.releaseOutputBuffer(o, false)
-                } else if (o == android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    Log.i(TAG, "sendspin: FLAC output ${d.outputFormat}")
-                } else break
-            }
+            if (!d.decode(c, decoded)) dropped++
         } catch (e: Exception) {
             dropped++
             if (decErrors++ < 5) Log.w(TAG, "sendspin: FLAC decode error ${e.javaClass.simpleName}: ${e.message}")
