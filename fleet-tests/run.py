@@ -21,11 +21,11 @@ def main():
     d = tempfile.mkdtemp(prefix="fleet-test-")
     try:
         pick = rd("WatchPicker.kt"); pick = pick[re.search(r"^class WatchPick\(", pick, re.M).start():]      # the rules only, not the view
-        for f, s in (("Session.kt", rd("WatchTogether.kt")), ("Pick.kt", pick), ("Flac.kt", rd("FlacFrames.kt"))):
+        for f, s in (("Session.kt", rd("WatchTogether.kt")), ("Pick.kt", pick), ("Flac.kt", rd("FlacFrames.kt")), ("Delay.kt", rd("SendspinDelay.kt"))):
             open(os.path.join(d, f), "w", encoding="utf-8").write(s)
         out = os.path.join(d, "out")
         if subprocess.run(["java", "-Xmx700m", "-cp", os.pathsep.join(comp), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib", "-no-reflect", "-nowarn", "-cp", os.pathsep.join([std, json]),
-                           "-d", out, os.path.join(d, "Session.kt"), os.path.join(d, "Pick.kt"), os.path.join(d, "Flac.kt"), os.path.join(HERE, "FlacCases.kt"), os.path.join(HERE, "Test.kt")]).returncode:
+                           "-d", out, os.path.join(d, "Session.kt"), os.path.join(d, "Pick.kt"), os.path.join(d, "Flac.kt"), os.path.join(d, "Delay.kt"), os.path.join(HERE, "FlacCases.kt"), os.path.join(HERE, "Test.kt")]).returncode:
             sys.exit("the test does not compile")
         cases = os.path.join(d, "flac.bin")
         if subprocess.run([sys.executable, os.path.join(HERE, "flac_cases.py"), cases]).returncode:

@@ -1988,11 +1988,14 @@ class BridgeService : Service() {
 
     // ── Sendspin (synchronised multi-room) ──────────────────────────────────────
 
+    /** The value somebody set by control/set; null = the model's default (SendspinDelay). */
+    private fun keptSendspinDelay(): Int? = getSharedPreferences("portal_ha", MODE_PRIVATE).let { if (it.contains(SendspinDelay.KEY)) it.getInt(SendspinDelay.KEY, 0) else null }
+
     private fun startSendspin() {
         if (sendspinPlayer != null) return
         Log.i(TAG, "sendspin: starting synced player as '${prefs?.deviceName}'")
         ensureNowPlayingOverlay()
-        SendspinAudioPlayer.extraDelayUs = getSharedPreferences("portal_ha", MODE_PRIVATE).getInt("sendspin_delay_ms", 0) * 1000L
+        SendspinAudioPlayer.extraDelayUs = SendspinDelay.effective(keptSendspinDelay(), android.os.Build.DEVICE) * 1000L
         sendspinPlayer = SendspinPlayer(this, deviceName = { prefs?.deviceName ?: "Portal" },
                 serverUrl = { prefs?.sendspinServerUrl ?: "" },
                 clientId = { prefs?.deviceId?.let { "portal-ha-bridge-$it" } ?: "" },
@@ -3861,7 +3864,7 @@ class BridgeService : Service() {
             "rtsp restart_fails=${rtspRestartFails.get()} start_fails=${rtspStreamer?.startFailures ?: 0} last_start_failure='${rtspStreamer?.lastStartFailure ?: ""}' " +
             "enc_fps=${rtspStreamer?.encoderFps ?: -1} | restarts service='${prefs?.restartTimes("service") ?: ""}' process='${prefs?.restartTimes("process") ?: ""}' | " +
             "page_probe='${DashboardActivity.lastPageProbe}' | ${sendspinPlayer?.statusLine() ?: "music off"} | " +
-            "${SettingsLock.status(this)} | ${prefs?.let { togglesLine(it) } ?: ""}"
+            "${SendspinDelay.line(keptSendspinDelay(), android.os.Build.DEVICE)} | ${SettingsLock.status(this)} | ${prefs?.let { togglesLine(it) } ?: ""}"
 
     private fun handleControlCommand(payload: String, p: Prefs) {
         val cmd = payload.trim().lowercase()
@@ -3966,12 +3969,16 @@ class BridgeService : Service() {
                 if (v == "flac" || v == "pcm") sp.edit().putString("sendspin_codec", v).apply()
                 say("sendspin_codec=${sp.getString("sendspin_codec", SendspinPlayer.CODEC_DEFAULT)} (applies at the next restart_service)")
             }
-            cmd.startsWith("sendspin_delay_ms") -> {
-                // fleet (2026-12-24): the big TV behind the Portal TV adds its own delay; live, kept (-500..1500, + = earlier)
-                val v = cmd.substringAfter(':', "").trim().toIntOrNull()
-                val sp = getSharedPreferences("portal_ha", MODE_PRIVATE)
-                if (v != null && v in -500..1500) { sp.edit().putInt("sendspin_delay_ms", v).apply(); SendspinAudioPlayer.extraDelayUs = v * 1000L }
-                say("sendspin_delay_ms=${sp.getInt("sendspin_delay_ms", 0)} (+ = plays earlier; live)")
+            cmd.startsWith(SendspinDelay.KEY) -> {
+                // fleet (2026-12-24): live, kept; <ms> (-500..1500, + = earlier) | default = the model's own value (SendspinDelay)
+                val was = keptSendspinDelay(); val now = SendspinDelay.after(was, cmd.substringAfter(':', ""))
+                if (now != was) {
+                    val e = getSharedPreferences("portal_ha", MODE_PRIVATE).edit()
+                    if (now == null) e.remove(SendspinDelay.KEY) else e.putInt(SendspinDelay.KEY, now)
+                    e.apply()
+                    SendspinAudioPlayer.extraDelayUs = SendspinDelay.effective(now, android.os.Build.DEVICE) * 1000L
+                }
+                say(SendspinDelay.line(now, android.os.Build.DEVICE))
             }
             // fleet (2026-12-25): silent; which content each FLAC decoder hands out under which time (file from the laptop)
             cmd.startsWith("flac_test") -> FlacTest.run(getExternalFilesDir(null), cmd.substringAfter(':', "live").trim()) { l -> say(l) }

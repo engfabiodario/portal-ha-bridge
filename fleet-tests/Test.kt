@@ -30,6 +30,14 @@ fun main(args: Array<String>) {
         b.member(RTV, """{"slug":"rolling_tv","name":"TV"}"""); same(b.w.members().last(), RTV to "Rolling TV"); b.member(RTV, ""); same(b.w.members().any { it.first == RTV }, false)
         val g = Bridge(GH); g.w.announce(); same(g.said[0].getString("name"), "Great Hall TV")
     }
+    test("sound delay: one default per model, a set value wins (0 too), 'default' forgets it, nonsense changes nothing") {
+        val d = SendspinDelay
+        same(listOf("aloha", "Aloha", "crown", "omni", "ripley", "cipher", "atlas", "").map { d.modelDefault(it) }, listOf(-28, -28, 10, 0, 0, 0, 0, 0))
+        same(d.effective(null, "aloha"), -28); same(d.effective(-28, "aloha"), -28); same(d.effective(0, "aloha"), 0); same(d.effective(10, "crown"), d.effective(null, "crown"))
+        same(d.after(null, "-15"), -15); same(d.after(-15, " default "), null); same(d.after(null, "default"), null); same(d.after(5, "0"), 0)
+        same(listOf("", "status", "2000", "-501", "1.5").map { d.after(7, it) }, List(5) { 7 }); same(d.after(null, "9999"), null)
+        same(d.line(null, "aloha").startsWith("sendspin_delay_ms=-28 (default;"), true); same(d.line(0, "aloha").startsWith("sendspin_delay_ms=0 (set; model default -28;"), true)
+    }
     val all = listOf(BAR, DIN, GH, RTV)
     test("picker: both TVs off, All never touches them, their own tap does") {
         val p = WatchPick(all, DIN, false); same(p.picked(), listOf(DIN)); same(p.isOn("*"), false)
