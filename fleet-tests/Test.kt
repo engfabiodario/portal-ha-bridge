@@ -22,7 +22,7 @@ fun same(a: Any?, b: Any?) { if (a != b) throw AssertionError("expected $b, got 
 fun test(name: String, f: () -> Unit) = try { f(); println("ok   rules: $name") } catch (e: Throwable) { bad++; println("FAIL rules: $name - ${e.message}") }
 const val BAR = "portal_plus_bar"; const val DIN = "portal_dining_room"; const val GH = "portal_tv_great_hall"; const val RTV = "rolling_tv"
 
-fun main() {
+fun main(args: Array<String>) {
     test("members: the Rolling TV only while announced, our names for the two TVs, nothing else gets in") {
         val b = Bridge(DIN); same(b.w.members(), listOf(DIN to "Dining Room"))
         b.member(GH, """{"slug":"$GH","name":"Great Hall"}"""); b.member(BAR, """{"name":"Bar"}"""); b.member("fridge", """{"name":"x"}"""); b.member("rolling_tv_2", "{}")
@@ -50,5 +50,6 @@ fun main() {
         val b = Bridge(DIN); b.w.handle("""{"cmd":"load","session":"s1","portals":["$DIN","$RTV"],"leader":"$DIN","video":"abcdefghijk","guest":true}""")
         same(b.w.sessionMembers().map { it.second }, listOf("Dining Room", "Rolling TV")); b.w.handle("""{"cmd":"leave","session":"s1","portals":["$RTV"]}"""); same(b.w.sessionMembers().size, 1); same(b.w.active, true)
     }
+    bad += flacCases(args[0])
     exitProcess(if (bad > 0) 1 else 0)
 }

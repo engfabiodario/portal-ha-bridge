@@ -124,19 +124,19 @@ class SendspinAudioPlayer(
         // one); a mid-session format change drops the old-format leftovers.
         if (hadTrack) buffer.flush()
         this.format = format
-        // fleet (2026-11-22, review b6-09, PILOT per Portal: control/set sendspin_codec:flac): FLAC frames are decoded here
-        // (MediaCodec audio/flac, codec_header = fLaC + STREAMINFO as csd-0) into the same PCM path, each decoded block
-        // keeping its chunk's server timestamp (= the decoder's presentation time), so the closed-loop sync is unchanged.
-        releaseDecoder()
+        // fleet (2026-11-22, review b6-09): FLAC blocks are decoded here (codec_header = fLaC + STREAMINFO) into the same PCM path, each
+        // with its chunk's server time, so the closed-loop sync is unchanged. The output is 16-bit whatever the stream has.
+        flac = null
         if (format.codec.equals("flac", ignoreCase = true)) {
-            if (!openFlacDecoder(format)) return
+            val hdr = runCatching { format.codecHeader?.let { android.util.Base64.decode(it, android.util.Base64.DEFAULT) } }.getOrNull()
+            flac = FlacFrames(hdr, format.bitDepth)
         } else if (!format.codec.equals("pcm", ignoreCase = true)) {
             Log.w(TAG, "sendspin: server chose codec '${format.codec}' but only PCM / FLAC are supported")
             return
         }
         val channelMask = if (format.channels >= 2)
             AndroidAudioFormat.CHANNEL_OUT_STEREO else AndroidAudioFormat.CHANNEL_OUT_MONO
-        val encoding = when (format.bitDepth) {
+        val encoding = when (if (flac != null) 16 else format.bitDepth) {
             16 -> AndroidAudioFormat.ENCODING_PCM_16BIT
             8 -> AndroidAudioFormat.ENCODING_PCM_8BIT
             32 -> AndroidAudioFormat.ENCODING_PCM_FLOAT
@@ -179,7 +179,7 @@ class SendspinAudioPlayer(
         resetAlignment()
         hwLatencyUs = initialHwLatencyUs(t)
         Log.i(TAG, "sendspin: audio configured ${format.sampleRate}Hz " +
-            "${format.channels}ch ${format.bitDepth}bit buf=${minBuf * 2}B " +
+            "${format.channels}ch ${format.bitDepth}bit ${format.codec} buf=${minBuf * 2}B " +
             "hwLatency~${hwLatencyUs / 1000}ms resume=$wasRunning")
         if (wasRunning) start()
     }
@@ -206,56 +206,24 @@ class SendspinAudioPlayer(
         buffer.flush()
         if (running) flushRequested = true else {
             runCatching { track?.pause(); track?.flush() }
-            flushDecoder()
             resetAlignment()
         }
     }
 
-    // ── FLAC (review b6-09; decoder choice and stamps: FlacBlocks) ────────────
-    private var decoder: FlacBlocks? = null
-    private val decoded = ArrayDeque<AudioChunk>()
+    // ── FLAC (review b6-09; our own decoder since 2026-12-25: FlacFrames says why) ──
+    private var flac: FlacFrames? = null
     private var decErrors = 0
 
-    private fun openFlacDecoder(f: StreamFormat): Boolean = runCatching {
-        val hdr = f.codecHeader?.let { android.util.Base64.decode(it, android.util.Base64.DEFAULT) }
-        val d = FlacBlocks(f.sampleRate, if (f.channels >= 2) 2 else 1, hdr)
-        decoder = d
-        Log.i(TAG, "sendspin: FLAC decoder ${d.name} (header ${hdr?.size ?: 0} B)")
-        true
-    }.getOrElse {
-        Log.w(TAG, "sendspin: FLAC decoder failed (${it.javaClass.simpleName}: ${it.message}) - no audio for this stream")
-        releaseDecoder(); false
-    }
-
-    private fun flushDecoder() {
-        decoded.clear()
-        decoder?.flush()
-    }
-
-    private fun releaseDecoder() {
-        decoded.clear()
-        decoder?.release()
-        decoder = null
-    }
-
-    /** One encoded chunk in; every PCM block the decoder has ready out (into [decoded], server timestamps kept). */
-    private fun decode(c: AudioChunk) {
-        val d = decoder ?: return
-        try {
-            if (!d.decode(c, decoded)) dropped++
-        } catch (e: Exception) {
-            dropped++
-            if (decErrors++ < 5) Log.w(TAG, "sendspin: FLAC decode error ${e.javaClass.simpleName}: ${e.message}")
-        }
-    }
-
-    /** The next PCM chunk: straight from the buffer (PCM) or through the decoder (FLAC). */
+    /** The next PCM chunk: straight from the buffer (PCM) or decoded here and now (FLAC) - one chunk in, its own samples out, its own time. */
     private fun nextPcmChunk(): AudioChunk? {
-        if (decoder == null) return buffer.poll(ClockSync.localMicros() + LOOKAHEAD_US)
-        decoded.removeFirstOrNull()?.let { return it }
         val raw = buffer.poll(ClockSync.localMicros() + LOOKAHEAD_US) ?: return null
-        decode(raw)
-        return decoded.removeFirstOrNull()
+        val f = flac ?: return raw
+        val pcm = try { f.decode(raw.data) } catch (e: Exception) {
+            dropped++
+            if (decErrors++ < 5) Log.w(TAG, "sendspin: FLAC block unreadable (${e.javaClass.simpleName}: ${e.message}) - silence in its place")
+            ByteArray(f.lastFrames * frameBytes)
+        }
+        return if (pcm.isEmpty()) null else AudioChunk(raw.serverTimestampMicros, pcm)
     }
 
     override fun stop() {
@@ -365,7 +333,6 @@ class SendspinAudioPlayer(
             if (flushRequested) {
                 flushRequested = false
                 runCatching { t.pause(); t.flush(); t.play() }
-                flushDecoder()
                 resetAlignment()
             }
             val chunk = pending ?: nextPcmChunk()
@@ -499,7 +466,6 @@ class SendspinAudioPlayer(
     }
 
     private fun releaseTrack() {
-        releaseDecoder()
         runCatching { track?.pause(); track?.flush(); track?.stop() }
         runCatching { track?.release() }
         track = null
