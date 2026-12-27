@@ -417,7 +417,8 @@ class SendspinPlayer(
             AudioFormat(codec = "pcm", channels = 2, sampleRate = 44100, bitDepth = 16),
             AudioFormat(codec = "pcm", channels = 2, sampleRate = 48000, bitDepth = 16),
         )
-        val formats = if (codecPref == "flac") listOf(
+        val formats = if (codecPref == "opus") listOf(AudioFormat(codec = "opus", channels = 2, sampleRate = 48000, bitDepth = 16)) + pcmFormats   // pilot, weak links only
+        else if (codecPref == "flac") listOf(
             AudioFormat(codec = "flac", channels = 2, sampleRate = 44100, bitDepth = 16),
             AudioFormat(codec = "flac", channels = 2, sampleRate = 48000, bitDepth = 16),
         ) + pcmFormats else pcmFormats

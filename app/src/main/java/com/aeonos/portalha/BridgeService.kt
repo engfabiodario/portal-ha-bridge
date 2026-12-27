@@ -3966,7 +3966,7 @@ class BridgeService : Service() {
                 // fleet (2026-11-22, review b6-09): flac (default since 2026-12-25) | pcm; applies at the next restart_service.
                 val v = cmd.substringAfter(':', "").trim()
                 val sp = getSharedPreferences("portal_ha", MODE_PRIVATE)
-                if (v == "flac" || v == "pcm") sp.edit().putString("sendspin_codec", v).apply()
+                if (v == "flac" || v == "pcm" || v == "opus") sp.edit().putString("sendspin_codec", v).apply()
                 say("sendspin_codec=${sp.getString("sendspin_codec", SendspinPlayer.CODEC_DEFAULT)} (applies at the next restart_service)")
             }
             cmd.startsWith(SendspinDelay.KEY) -> {

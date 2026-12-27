@@ -131,13 +131,15 @@ class SendspinAudioPlayer(
         if (format.codec.equals("flac", ignoreCase = true)) {
             val hdr = runCatching { format.codecHeader?.let { android.util.Base64.decode(it, android.util.Base64.DEFAULT) } }.getOrNull()
             flac = FlacFrames(hdr, format.bitDepth)
+        } else if (format.codec.equals("opus", ignoreCase = true)) {
+            opus = runCatching { OpusFrames(format.sampleRate, format.channels) }.onFailure { Log.w(TAG, "sendspin: no opus decoder: ${it.message}") }.getOrNull() ?: return
         } else if (!format.codec.equals("pcm", ignoreCase = true)) {
             Log.w(TAG, "sendspin: server chose codec '${format.codec}' but only PCM / FLAC are supported")
             return
         }
         val channelMask = if (format.channels >= 2)
             AndroidAudioFormat.CHANNEL_OUT_STEREO else AndroidAudioFormat.CHANNEL_OUT_MONO
-        val encoding = when (if (flac != null) 16 else format.bitDepth) {
+        val encoding = when (if (flac != null || opus != null) 16 else format.bitDepth) {
             16 -> AndroidAudioFormat.ENCODING_PCM_16BIT
             8 -> AndroidAudioFormat.ENCODING_PCM_8BIT
             32 -> AndroidAudioFormat.ENCODING_PCM_FLOAT
@@ -215,9 +217,23 @@ class SendspinAudioPlayer(
     // ── FLAC (review b6-09; our own decoder since 2026-12-25: FlacFrames says why) ──
     private var flac: FlacFrames? = null
     private var decErrors = 0
+    private var opus: OpusFrames? = null     // pilot, see OpusFrames; released with the track, used by the feeder only
+
+    private fun nextOpusChunk(o: OpusFrames): AudioChunk? {
+        while (running) {
+            val raw = buffer.poll(ClockSync.localMicros() + LOOKAHEAD_US) ?: return null
+            try { o.decode(raw.data, raw.serverTimestampMicros)?.let { return AudioChunk(it.first, it.second) } } catch (e: Exception) {
+                dropped++
+                if (decErrors++ < 5) Log.w(TAG, "sendspin: opus packet unreadable (${e.javaClass.simpleName}: ${e.message})")
+                o.flush()
+            }
+        }
+        return null
+    }
 
     /** The next PCM chunk: straight from the buffer (PCM) or decoded here and now (FLAC) - one chunk in, its own samples out, its own time. */
     private fun nextPcmChunk(): AudioChunk? {
+        opus?.let { return nextOpusChunk(it) }
         val raw = buffer.poll(ClockSync.localMicros() + LOOKAHEAD_US) ?: return null
         val f = flac ?: return raw
         val pcm = try { f.decode(raw.data) } catch (e: Exception) {
@@ -334,6 +350,7 @@ class SendspinAudioPlayer(
             if (flushRequested) {
                 flushRequested = false
                 runCatching { t.pause(); t.flush(); t.play() }
+                opus?.flush()
                 resetAlignment()
             }
             val chunk = pending ?: nextPcmChunk()
@@ -458,6 +475,7 @@ class SendspinAudioPlayer(
     }
 
     private fun releaseTrack() {
+        opus?.release(); opus = null
         runCatching { track?.pause(); track?.flush(); track?.stop() }
         runCatching { track?.release() }
         track = null
