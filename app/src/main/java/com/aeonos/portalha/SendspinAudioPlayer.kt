@@ -36,7 +36,7 @@ import kotlin.math.roundToLong
  *  - |E| > 25 ms : hard re-align - trim the late part of the chunk (or drop it), or write
  *                  silence first when early. Happens at start, on a join, after a stall.
  *  - 1.5..25 ms  : gentle catch-up - the chunk is resampled (<= 0.27 %), the classic drift correction; 5..25 ms right after
- *                  a start or a dropout: once, at 1 %. The rules are in SendspinSteer.
+ *                  a start or a dropout: once, at 0.5 %. The rules are in SendspinSteer.
  * Chunks are otherwise written back to back (the blocking AudioTrack write paces us), so in
  * steady state the pipeline stays full and contiguous. Every player in a group does the same
  * against the same server clock, so a Portal that joins mid-song lands on the others within a

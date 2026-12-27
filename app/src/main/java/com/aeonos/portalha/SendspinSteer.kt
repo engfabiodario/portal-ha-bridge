@@ -9,8 +9,8 @@ import kotlin.math.roundToInt
  *  - beyond 25 ms: cut / fill at once (first chunk and after a dropout by one reading, else by three in a row and the smallest of them);
  *    At most MAX_PAD_US of silence in one go; NEW (2026-12-27): the rest of a longer one follows whatever its size. Start s1: some 420 ms were missing,
  *    both Portal 10" logged one fill of exactly 400 and 18 ms left over: below the 25 ms, so it glided away for 40 s;
- *  - NEW 5..25 ms after a start or a dropout: once the readings stand still, exactly that much is taken out or put in at 1 % speed
- *    (18 ms = 1.8 s, no cut). ONCE per start or dropout, a fixed amount: it cannot swing over;
+ *  - NEW 5..25 ms after a start or a dropout: once the readings stand still, exactly that much is taken out or put in at 0.5 % speed
+ *    (18 ms = 3.6 s, no cut; 0.5 % = 9 cents, 1 % would be 17 and a held piano note shows it). ONCE per start or dropout, a fixed amount: it cannot swing over;
  *  - the rest above 1.5 ms: the old gentle glide, 0.09 % per 5 ms, 0.27 % at most. That was meant per 25 ms of sound but counted per CHUNK: with FLAC
  *    (one chunk = 104 ms) it was 4 times weaker, 18 ms took over 40 s (rooms' own logs, start s1).
  */
@@ -20,7 +20,7 @@ class SendspinSteer(private val rate: Int) {
         const val MAX_PAD_US = 400_000L      // silence in one go (a chunk that is seconds ahead is waited for)
         const val SOFT_US = 1_500L           // dead band of the gentle correction
         const val QUICK_US = 5_000L          // from here on the quick glide, after a start or a dropout
-        const val QUICK_SHARE = 0.01         // speed of it
+        const val QUICK_SHARE = 0.005        // speed of it
         const val QUICK_WITHIN_US = 10_000_000L // so long after the last cut / fill of a start or a dropout
         const val STILL_US = 2_000L          // the readings differ by less than this ...
         const val STILL_FOR_US = 300_000L    // ... for so long, and at least STILL_N of them

@@ -42,11 +42,11 @@ fun steerTests() {
         for ((name, log) in listOf("s1 Downstairs" to listOf(-18.0, -11.3, -6.4, -3.4), "s1 Living" to listOf(-18.1, -11.5, -6.4, -3.3), "a3 Kitchen" to listOf(19.0, 12.8, 7.3, 3.7, 1.6))) {
             val r = SteerRoom(log[0]); val got = log.drop(1).map { r.oldRun(10.0) }
             println("     $name old rule, every 10 s: log ${log.drop(1)}  model ${got.map { "%.1f".format(it) }}"); got.zip(log.drop(1)).forEach { (g, l) -> near(g, l, 0.7, name) } } }
-    test("steer: the same starts with the new rule: within 5 ms in 2 s, within 1.6 ms in 3 s, once, no cut, 1 % at most, never past the goal") {
+    test("steer: the same starts with the new rule: within 5 ms in 3.5 s, within 1.6 ms in 5.6 s, once, no cut, 0.5 % at most, never past the goal") {
         for ((name, ms) in listOf("s1 Kitchen" to -7.2, "s1 Downstairs" to -18.0, "s1 Living" to -18.1, "a3 Kitchen" to 19.0, "a4 Kitchen" to -16.0, "worst" to 24.0, "worst" to -24.0)) for (seed in 1..20) {
             val a = SteerRoom(ms, seed = seed); val five = a.until(5.0); val b = SteerRoom(ms, seed = seed); val two = b.until(1.6)
             if (seed == 1) println("     $name $ms ms: within 5 ms after ${"%.1f".format(five)} s, within 1.6 ms after ${"%.1f".format(two)} s, old rule after 10 s still ${"%.1f".format(SteerRoom(ms).oldRun(10.0))} ms")
-            less(five, if (abs(ms) > 20) 2.5 else 2.0, "$name 5 ms"); less(two, 3.0, "$name 1.6 ms"); same(a.s.quickRuns, 1); same(a.cuts, 0); less(a.fastest, 0.01, "speed") } }
+            less(five, if (abs(ms) > 20) 4.7 else 3.5, "$name 5 ms"); less(two, 5.6, "$name 1.6 ms"); same(a.s.quickRuns, 1); same(a.cuts, 0); less(a.fastest, 0.005, "speed") } }
     test("steer: s2..s5 (0.0 to 0.3 ms at the first line): nothing is touched for 60 s") {
         for (ms in listOf(0.0, 0.1, 0.2, -0.3)) for (seed in 1..10) { val r = SteerRoom(ms, seed = seed); near(r.run(60.0), ms, 0.01, "moved"); same(r.s.quickRuns, 0) } }
     test("steer: every wanted distance -24..24 ms, FLAC and PCM chunks, noise up to 0.9 ms: right place, never over it by more than 1.6 ms") {
@@ -62,5 +62,5 @@ fun steerTests() {
     test("steer: big ones as before: at once at the start, later only after 3 readings in a row; what is left after it goes quickly, once") {
         val a = SteerRoom(-400.0); a.run(1.0); same(a.cuts, 1); less(abs(a.off / 1000), 1.0, "fill")
         val b = SteerRoom(0.0); b.run(30.0); b.off += 200_000; same(b.s.next(b.read().toLong(), 4608, true).kind, SendspinSteer.Kind.PLAY); same(b.s.next(b.read().toLong(), 4608, true).kind, SendspinSteer.Kind.PLAY); same(b.s.next(b.read().toLong(), 4608, true).kind, SendspinSteer.Kind.CUT)
-        val c = SteerRoom(0.0); c.run(60.0); c.s.lost(); c.off = -18_000.0; val s = c.until(5.0); less(s, 2.0, "after a dropout"); same(c.s.quickRuns, 1); c.s.lost(); c.off = 18_000.0; less(c.until(5.0), 2.0, "after the next one"); same(c.s.quickRuns, 2) }
+        val c = SteerRoom(0.0); c.run(60.0); c.s.lost(); c.off = -18_000.0; val s = c.until(5.0); less(s, 3.5, "after a dropout"); same(c.s.quickRuns, 1); c.s.lost(); c.off = 18_000.0; less(c.until(5.0), 3.5, "after the next one"); same(c.s.quickRuns, 2) }
 }
