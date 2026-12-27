@@ -38,6 +38,7 @@ fun main(args: Array<String>) {
         same(listOf("", "status", "2000", "-501", "1.5").map { d.after(7, it) }, List(5) { 7 }); same(d.after(null, "9999"), null)
         same(d.line(null, "aloha").startsWith("sendspin_delay_ms=-28 (default;"), true); same(d.line(0, "aloha").startsWith("sendspin_delay_ms=0 (set; model default -28;"), true)
     }
+    steerTests()
     val all = listOf(BAR, DIN, GH, RTV)
     test("picker: both TVs off, All never touches them, their own tap does") {
         val p = WatchPick(all, DIN, false); same(p.picked(), listOf(DIN)); same(p.isOn("*"), false)

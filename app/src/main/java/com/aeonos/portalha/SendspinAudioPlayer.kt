@@ -35,8 +35,8 @@ import kotlin.math.roundToLong
  * It compares that with the chunk's scheduled time S:  error E = nextOut - S  (> 0 = late).
  *  - |E| > 25 ms : hard re-align - trim the late part of the chunk (or drop it), or write
  *                  silence first when early. Happens at start, on a join, after a stall.
- *  - 1.5..25 ms  : gentle catch-up - the chunk is resampled by 1-3 frames (<= ~0.3 %, inaudible),
- *                  the classic drift correction.
+ *  - 1.5..25 ms  : gentle catch-up - the chunk is resampled (<= 0.27 %), the classic drift correction; 5..25 ms right after
+ *                  a start or a dropout: once, at 1 %. The rules are in SendspinSteer.
  * Chunks are otherwise written back to back (the blocking AudioTrack write paces us), so in
  * steady state the pipeline stays full and contiguous. Every player in a group does the same
  * against the same server clock, so a Portal that joins mid-song lands on the others within a
@@ -52,13 +52,9 @@ class SendspinAudioPlayer(
         /** fleet (2026-12-24): what comes after this device and isn't in its own figures (a TV on HDMI): play this much EARLIER. */
         @Volatile var extraDelayUs = 0L
         private const val TAG = "PortalHA"
-        private const val HARD_US = 25_000L            // beyond this: trim / pad at once
-        private const val SOFT_US = 1_500L             // dead band of the gentle correction
         private const val LOOKAHEAD_US = 10_000_000L   // we take chunks long before they are due
-        private const val MAX_PAD_US = 400_000L        // pad at most this much silence per pass ...
-        private const val SILENCE_PIECE_FRAMES = 1024  // ... in small blocking writes (stop stays responsive)
+        private const val SILENCE_PIECE_FRAMES = 1024  // silence goes in in small blocking writes (stop stays responsive)
         private const val HW_ALPHA = 0.05              // EMA weight of a new hardware-latency sample
-        private const val ERR_ALPHA = 0.2              // EMA weight of a new sync-error sample
 
         // fleet (2026-11-22, review b6-06): process-wide totals for sensor.<slug>_music_link (the library builds a new
         // player per session; these survive it). Written by the feeder thread only.
@@ -92,16 +88,13 @@ class SendspinAudioPlayer(
     private var framesWritten = 0L            // frames handed to the track since its last flush
     private var hwLatencyUs = -1L             // HAL/DSP latency beyond the track's own buffer
     private var pending: AudioChunk? = null
-    private var aligned = false
-    private var errSmoothUs = 0.0
-    private var hardStreak = 0
-    private var hardMinUs = 0L
+    private var steer = SendspinSteer(rate)
     private var lastUnderrunCount = 0
     private val ts = AudioTimestamp()
     private var silence = ByteArray(0)
 
     // Stats for the 10 s log line.
-    private var trims = 0; private var pads = 0; private var soft = 0; private var underruns = 0
+    private var trims = 0; private var pads = 0; private var soft = 0; private var quick = 0; private var underruns = 0
     private var trimmedUs = 0L; private var paddedUs = 0L
 
     override val isPlaying: Boolean get() = running
@@ -146,6 +139,7 @@ class SendspinAudioPlayer(
             }
         }
         rate = format.sampleRate
+        steer = SendspinSteer(rate)
         channels = if (format.channels >= 2) 2 else 1
         val bytesPerSample = when (encoding) {
             AndroidAudioFormat.ENCODING_PCM_8BIT -> 1
@@ -268,10 +262,7 @@ class SendspinAudioPlayer(
     private fun resetAlignment() {
         framesWritten = 0
         pending = null
-        aligned = false
-        errSmoothUs = 0.0
-        hardStreak = 0
-        hardMinUs = 0L
+        steer.reset()
     }
 
     // ── timing ────────────────────────────────────────────────────────────────
@@ -350,50 +341,33 @@ class SendspinAudioPlayer(
             // The track ran dry (stream stall, Wi-Fi gap): whatever comes next is re-aligned at once.
             val urc = runCatching { t.underrunCount }.getOrDefault(0)
             if (urc != lastUnderrunCount) {
-                if (aligned && urc > lastUnderrunCount) { aligned = false; underruns++; totUnderruns++ }
+                if (steer.aligned && urc > lastUnderrunCount) { steer.lost(); underruns++; totUnderruns++ }
                 lastUnderrunCount = urc
             }
             val err = nextOutUs(t, now) - scheduledUs(chunk, now)   // > 0: late, < 0: early
-            errSmoothUs = if (aligned) errSmoothUs * (1 - ERR_ALPHA) + err * ERR_ALPHA else err.toDouble()
-            // Hard moves on the raw error before the first write; afterwards only after 3 chunks
-            // in a row agree, by the smallest of them (a single noisy timestamp must not cut the
-            // music).
-            val hardErr = if (!aligned) err else {
-                if (abs(err) > HARD_US && (hardStreak == 0 || (err > 0) == (hardMinUs > 0))) {
-                    hardMinUs = if (hardStreak == 0 || abs(err) < abs(hardMinUs)) err else hardMinUs
-                    hardStreak++
-                } else { hardStreak = 0; hardMinUs = 0 }
-                if (hardStreak >= 3) hardMinUs.also { hardStreak = 0; hardMinUs = 0 } else 0L
-            }
             val chunkFrames = (chunk.data.size / frameBytes).toLong()
-
-            if (hardErr < -HARD_US) {
-                // Early: fill the gap with silence, at most MAX_PAD_US per pass (a chunk that is
+            // Cuts and fills on the raw error before the first write; afterwards only after 3 chunks in a row agree
+            // (a single noisy timestamp must not cut the music). See SendspinSteer.
+            val move = steer.next(err, chunkFrames, pcm16)
+            if (move.kind == SendspinSteer.Kind.PAD) {
+                // Early: fill the gap with silence, at most SendspinSteer.MAX_PAD_US per pass (a chunk that is
                 // seconds ahead is simply waited for while the silence plays out).
-                val padUs = (-hardErr).coerceAtMost(MAX_PAD_US)
-                if (writeSilence(t, usToFrames(padUs))) { pads++; totPads++; paddedUs += padUs }
-                errSmoothUs = 0.0
-                aligned = true
+                if (writeSilence(t, usToFrames(move.us))) { pads++; totPads++; paddedUs += move.us }
                 continue
             }
             var data = chunk.data
-            if (hardErr > HARD_US) {
-                val dropFrames = usToFrames(hardErr)
-                trims++; totTrims++; trimmedUs += hardErr
-                errSmoothUs = 0.0
+            if (move.kind == SendspinSteer.Kind.CUT) {
+                val dropFrames = usToFrames(move.us)
+                trims++; totTrims++; trimmedUs += move.us
                 if (dropFrames >= chunkFrames) {        // whole chunk is already past
                     pending = null
-                    aligned = true
                     continue
                 }
                 data = data.copyOfRange((dropFrames * frameBytes).toInt(), data.size)
-            } else if (aligned && pcm16 && abs(errSmoothUs) > SOFT_US && chunkFrames > 64) {
-                // Gentle catch-up: 1 frame per 25 ms chunk ~ 0.09 %, up to 3 frames when further off.
-                val k = ((abs(errSmoothUs) / 5_000.0).toInt() + 1).coerceAtMost(3)
-                data = resample16(data, if (errSmoothUs > 0) -k else k)
-                soft++; totSoft++
+            } else if (move.frames != 0) {
+                data = resample16(data, move.frames)
+                if (move.quick) quick++ else { soft++; totSoft++ }
             }
-            aligned = true
             pending = null
             val n = runCatching { t.write(data, 0, data.size) }.getOrDefault(0)
             if (n < 0) {
@@ -408,13 +382,13 @@ class SendspinAudioPlayer(
             if (ms - lastReport > 10_000) {
                 Log.i(TAG, "sendspin: audio ${written / 1024}KB written, buffered=${buffer.size} " +
                     "dropped=$dropped sync err=${"%.1f".format(err / 1000.0)}ms " +
-                    "avg=${"%.1f".format(errSmoothUs / 1000.0)}ms hw=${hwLatencyUs / 1000}ms " +
+                    "avg=${"%.1f".format(steer.smoothUs / 1000.0)}ms hw=${hwLatencyUs / 1000}ms " +
                     "out=${framesToUs(bufferedFrames(t)) / 1000}ms static=${buffer.staticDelayMicros / 1000}ms " +
-                    "trims=$trims(${trimmedUs / 1000}ms) pads=$pads(${paddedUs / 1000}ms) soft=$soft underruns=$underruns")
+                    "trims=$trims(${trimmedUs / 1000}ms) pads=$pads(${paddedUs / 1000}ms) soft=$soft quick=$quick underruns=$underruns")
                 lastReport = ms
-                lastErrMs = err / 1000.0; avgErrMs = errSmoothUs / 1000.0
+                lastErrMs = err / 1000.0; avgErrMs = steer.smoothUs / 1000.0
                 outMs = framesToUs(bufferedFrames(t)) / 1000; hwMs = hwLatencyUs / 1000; lastReportWallMs = ms
-                trims = 0; pads = 0; soft = 0; underruns = 0; trimmedUs = 0; paddedUs = 0
+                trims = 0; pads = 0; soft = 0; quick = 0; underruns = 0; trimmedUs = 0; paddedUs = 0
             }
         }
     }
