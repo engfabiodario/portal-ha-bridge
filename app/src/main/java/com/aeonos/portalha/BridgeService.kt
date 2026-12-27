@@ -3848,7 +3848,7 @@ class BridgeService : Service() {
     }
 
     private fun publishCapabilities(p: Prefs) {
-        val json = "{\"control\":[\"restart_stream\",\"restart_service\",\"restart_process\",\"reload\",\"sendspin_buffer_kb\",\"wifi_perf_lock\",\"toggle\",\"toggles\",\"status\"," +
+        val json = "{\"control\":[\"restart_stream\",\"restart_service\",\"restart_process\",\"reload\",\"sendspin_buffer_kb\",\"wifi_perf_lock\",\"wifi_info\",\"wifi_rejoin\",\"toggle\",\"toggles\",\"status\"," +
             "\"rtsp_status\",\"rtsp_max_age_ms\",\"music_status\",\"settings_unlock\",\"sendspin_codec\",\"sendspin_delay_ms\",\"flac_test\"]," +
             "\"selfheal\":[\"ON\",\"OFF\",\"status\",\"tick\",\"test\",\"helper\",\"strict\"]," +
             "\"features\":[\"camera_revive\",\"mqtt_publisher\",\"exit_dump\",\"webview_retry\",\"net_diet\",\"camera_encoder\",\"camera_live_rate\",\"rtsp_auth\",\"photo_hold\"]," +
@@ -3993,7 +3993,36 @@ class BridgeService : Service() {
                 if (v == "on" || v == "off") { p.wifiPerfLock = v == "on"; updateWifiPerfLock("control") }
                 say("wifi_perf_lock pref=${p.wifiPerfLock} held=${wifiPerfLock?.isHeld == true}")
             }
+            // fleet (2026-12-27): 'wifi_info' = which band and how strong; 'wifi_rejoin' = join the Wi-Fi anew, so Android picks the best
+            // access point and band again (Coffee Area sat on 2.4 GHz at -28 dBm, Living Room on a far Deco: both lost music
+            // for a moment every 1 to 2 minutes, 8 other rooms never). Off for about 3 s; the self-heal switches it on as well.
+            cmd == "wifi_info" -> say(wifiInfoLine())
+            cmd == "wifi_rejoin" -> {
+                val busy = if (inCall || ringing) "a call" else null
+                val no = if (busy != null) busy else p.takeRestartSlot("wifi", 6, 24 * 3_600_000L)
+                if (no != null) say("wifi_rejoin refused: $no")
+                else { say("wifi_rejoin: now ${wifiInfoLine()}"); Handler(Looper.getMainLooper()).postDelayed({ wifiRejoin() }, 1_500) }
+            }
             else -> say("unknown command '$cmd' - ignored")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun wifiInfoLine(): String = runCatching {
+        val i = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)?.connectionInfo
+        "wifi_info ${i?.frequency} MHz, ${i?.rssi} dBm, ${i?.linkSpeed} Mbit/s"
+    }.getOrElse { "wifi_info ${it.message}" }
+
+    @Suppress("DEPRECATION")
+    private fun wifiRejoin() {
+        val wm = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java) ?: return
+        when (android.os.Build.VERSION.SDK_INT) {
+            android.os.Build.VERSION_CODES.P -> {
+                Log.i(TAG, "wifi_rejoin: off = ${wm.setWifiEnabled(false)}")
+                for (n in 1..12) Handler(Looper.getMainLooper()).postDelayed({ if (!wm.isWifiEnabled) Log.i(TAG, "wifi_rejoin: on ($n) = ${wm.setWifiEnabled(true)}") }, n * 3_000L)
+            }
+            android.os.Build.VERSION_CODES.Q -> Log.i(TAG, "wifi_rejoin: ${selfHeal?.helper("toggle")}")
+            else -> Log.i(TAG, "wifi_rejoin: not on Android ${android.os.Build.VERSION.RELEASE}")
         }
     }
 
