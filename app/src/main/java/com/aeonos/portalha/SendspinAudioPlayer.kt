@@ -67,6 +67,14 @@ class SendspinAudioPlayer(
         @Volatile @JvmStatic var outMs = 0L
         @Volatile @JvmStatic var hwMs = 0L
         @Volatile @JvmStatic var lastReportWallMs = 0L
+
+        /**
+         * fleet (2026-12-27): the latency this device really had last time, per sample rate. Android's own first figure is far off (79 instead of
+         * 144 ms on a Portal 10", 47 instead of 67 on a Portal+, the same at every start), so every start was cut and filled until the real one was
+         * measured. Feeder / configure only; gone with the process (then the first start is as before).
+         */
+        private val knownHwUs = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+        private const val EVENTS_MS = 15_000L          // so long after a start every cut and fill has its own log line
     }
 
     private var track: AudioTrack? = null
@@ -171,7 +179,7 @@ class SendspinAudioPlayer(
             .also { it.setVolume(if (systemMuted) 0f else gain) }   // a rebuild must not un-mute us
         track = t
         resetAlignment()
-        hwLatencyUs = initialHwLatencyUs(t)
+        hwLatencyUs = knownHwUs[rate] ?: initialHwLatencyUs(t)
         Log.i(TAG, "sendspin: audio configured ${format.sampleRate}Hz " +
             "${format.channels}ch ${format.bitDepth}bit ${format.codec} buf=${minBuf * 2}B " +
             "hwLatency~${hwLatencyUs / 1000}ms resume=$wasRunning")
@@ -319,6 +327,8 @@ class SendspinAudioPlayer(
         runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
         var lastReport = System.currentTimeMillis()
         var idleLogged = false
+        val begun = lastReport
+        var quickSeen = steer.quickRuns
         while (running) {
             val t = track ?: break
             if (flushRequested) {
@@ -349,6 +359,13 @@ class SendspinAudioPlayer(
             // Cuts and fills on the raw error before the first write; afterwards only after 3 chunks in a row agree
             // (a single noisy timestamp must not cut the music). See SendspinSteer.
             val move = steer.next(err, chunkFrames, pcm16)
+            if (move.kind != SendspinSteer.Kind.PLAY || steer.quickRuns != quickSeen) {
+                quickSeen = steer.quickRuns
+                val at = System.currentTimeMillis() - begun
+                if (at < EVENTS_MS) Log.i(TAG, "sendspin: +${at}ms ${if (move.kind == SendspinSteer.Kind.PLAY) "GLIDE" else move.kind.name} " +
+                    "${move.us / 1000}ms err=${"%.1f".format(err / 1000.0)}ms hw=${hwLatencyUs / 1000}ms out=${framesToUs(bufferedFrames(t)) / 1000}ms " +
+                    "head=${framesWritten} underruns=$urc")
+            }
             if (move.kind == SendspinSteer.Kind.PAD) {
                 // Early: fill the gap with silence, at most SendspinSteer.MAX_PAD_US per pass (a chunk that is
                 // seconds ahead is simply waited for while the silence plays out).
@@ -385,6 +402,7 @@ class SendspinAudioPlayer(
                     "avg=${"%.1f".format(steer.smoothUs / 1000.0)}ms hw=${hwLatencyUs / 1000}ms " +
                     "out=${framesToUs(bufferedFrames(t)) / 1000}ms static=${buffer.staticDelayMicros / 1000}ms " +
                     "trims=$trims(${trimmedUs / 1000}ms) pads=$pads(${paddedUs / 1000}ms) soft=$soft quick=$quick underruns=$underruns")
+                if (underruns == 0 && trims == 0 && pads == 0 && kotlin.math.abs(err) < 3_000 && hwLatencyUs in 5_000..600_000) knownHwUs[rate] = hwLatencyUs
                 lastReport = ms
                 lastErrMs = err / 1000.0; avgErrMs = steer.smoothUs / 1000.0
                 outMs = framesToUs(bufferedFrames(t)) / 1000; hwMs = hwLatencyUs / 1000; lastReportWallMs = ms
