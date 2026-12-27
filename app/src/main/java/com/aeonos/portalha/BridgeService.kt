@@ -4021,7 +4021,14 @@ class BridgeService : Service() {
                 Log.i(TAG, "wifi_rejoin: off = ${wm.setWifiEnabled(false)}")
                 for (n in 1..12) Handler(Looper.getMainLooper()).postDelayed({ if (!wm.isWifiEnabled) Log.i(TAG, "wifi_rejoin: on ($n) = ${wm.setWifiEnabled(true)}") }, n * 3_000L)
             }
-            android.os.Build.VERSION_CODES.Q -> Log.i(TAG, "wifi_rejoin: ${selfHeal?.helper("toggle")}")
+            // The helper refuses its radio toggle while the link is up. disconnect() + reconnect() are accepted from this app on
+            // Android 10 (self-heal ladder, 2026-10-29); reconnect() scans anew. Repeated until the link is back.
+            android.os.Build.VERSION_CODES.Q -> {
+                Log.i(TAG, "wifi_rejoin: disconnect = ${wm.disconnect()}")
+                for (n in 1..12) Handler(Looper.getMainLooper()).postDelayed({
+                    if (n == 1 || (wm.connectionInfo?.networkId ?: -1) < 0) Log.i(TAG, "wifi_rejoin: reconnect ($n) = ${wm.reconnect()}")
+                }, 1_500L + (n - 1) * 6_000L)
+            }
             else -> Log.i(TAG, "wifi_rejoin: not on Android ${android.os.Build.VERSION.RELEASE}")
         }
     }
